@@ -1,0 +1,2123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>HiddenPixel - Progress</title>
+<!--
+  HiddenPixel dashboard: progress view + (inside the pywebview window only) a control panel.
+
+  - Standalone (plain browser): read-only, polls status.json every second (fetch, no-store).
+  - Inside the app window (window.pywebview): the control panel appears and the page polls
+    pywebview.api.get_state() instead (no fetch, so file:// is fine).
+  - No external resources, no data is ever inserted as HTML (textContent only).
+  - Where it reads from, in order: window.VV_STATUS_URL, ?src=..., "status.json"
+    (relative to this page). Serve this page and status.json from the same
+    folder over http (for pywebview: http_server=True), because WebView2
+    blocks fetch() from file:// pages.
+  - Optional ?theme=light|dark forces a theme; default follows the OS.
+  - Host hook (display only): window.VVDashboard.render(doc) accepts a parsed
+    status object, for a wrapper that pushes data instead of using fetch.
+
+  Styling: every colour, size and font is a --vv-* variable below, and every
+  element has a stable vv-* class and data-state attribute, so the pywebview
+  wrapper can restyle by editing :root or injecting a stylesheet.
+-->
+<style>
+:root {
+  --vv-bg: #f5f6f8;
+  --vv-surface: #ffffff;
+  --vv-surface-2: #eef0f3;
+  --vv-border: #d8dce2;
+  --vv-text: #14171c;
+  --vv-muted: #5b6470;
+  --vv-accent: #2563eb;
+  --vv-ok: #166534;
+  --vv-warn: #b45309;
+  --vv-err: #b91c1c;
+  --vv-ok-bg: #e7f5ec;
+  --vv-warn-bg: #fff3df;
+  --vv-err-bg: #fdecec;
+  --vv-track: #e2e5ea;
+  --vv-accent-ink: #1d4ed8; --vv-accent-bg: #e8effd; --vv-on-accent: #ffffff; --vv-ctl-h: 36px;
+  --vv-radius: 10px;
+  --vv-gap: 14px;
+  --vv-pad: 16px;
+  --vv-bar-h: 10px;
+  --vv-bar-h-overall: 6px;
+  --vv-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --vv-mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+  --vv-font-size: 14px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --vv-bg: #0f1216; --vv-surface: #171b21; --vv-surface-2: #1f242c; --vv-border: #2b323c;
+    --vv-text: #e7eaee; --vv-muted: #98a2b0; --vv-accent: #5b8def;
+    --vv-ok: #4ade80; --vv-warn: #fbbf24; --vv-err: #f87171;
+    --vv-ok-bg: #12261b; --vv-warn-bg: #2b2210; --vv-err-bg: #2d1717; --vv-track: #272d36; --vv-accent-ink: #8fb0f7; --vv-accent-bg: #16233d; --vv-on-accent: #0b1220;
+  }
+}
+:root[data-theme="dark"] {
+  --vv-bg: #0f1216; --vv-surface: #171b21; --vv-surface-2: #1f242c; --vv-border: #2b323c;
+  --vv-text: #e7eaee; --vv-muted: #98a2b0; --vv-accent: #5b8def;
+  --vv-ok: #4ade80; --vv-warn: #fbbf24; --vv-err: #f87171;
+  --vv-ok-bg: #12261b; --vv-warn-bg: #2b2210; --vv-err-bg: #2d1717; --vv-track: #272d36; --vv-accent-ink: #8fb0f7; --vv-accent-bg: #16233d; --vv-on-accent: #0b1220;
+}
+
+[hidden] { display: none !important; }
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--vv-bg);
+  color: var(--vv-text);
+  font: var(--vv-font-size)/1.45 var(--vv-font);
+  -webkit-font-smoothing: antialiased;
+}
+
+.vv-app { max-width: 880px; margin: 0 auto; padding: 20px 16px 32px; display: flex; flex-direction: column; gap: var(--vv-gap); }
+
+/* header */
+.vv-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.vv-header__title { display: flex; align-items: baseline; gap: 10px; }
+.vv-title { margin: 0; font-size: 1.35rem; font-weight: 650; letter-spacing: .1px; }
+.vv-mode { color: var(--vv-muted); }
+.vv-header__meta { display: flex; align-items: center; gap: 14px; }
+.vv-elapsed { color: var(--vv-muted); }
+.vv-elapsed strong { color: var(--vv-text); font-family: var(--vv-mono); font-weight: 600; }
+
+/* chips */
+.vv-chip {
+  display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: .8rem; font-weight: 600;
+  background: var(--vv-surface-2); color: var(--vv-muted); border: 1px solid var(--vv-border); white-space: nowrap;
+}
+.vv-chip[data-state="running"] { color: var(--vv-accent); border-color: var(--vv-accent); }
+.vv-chip[data-state="done"] { color: var(--vv-ok); background: var(--vv-ok-bg); border-color: var(--vv-ok); }
+.vv-chip[data-state="failed"] { color: var(--vv-err); background: var(--vv-err-bg); border-color: var(--vv-err); }
+
+/* progress bars */
+.vv-bar { height: var(--vv-bar-h); background: var(--vv-track); border-radius: 999px; overflow: hidden; }
+.vv-bar--overall { height: var(--vv-bar-h-overall); }
+.vv-bar__fill { height: 100%; width: 0; background: var(--vv-accent); border-radius: inherit; transition: width .5s ease, background-color .3s ease; }
+[data-state="done"] > .vv-bar__fill { background: var(--vv-ok); }
+[data-state="failed"] > .vv-bar__fill { background: var(--vv-err); }
+[data-state="pending"] > .vv-bar__fill { background: var(--vv-muted); }
+
+/* cards */
+.vv-card { background: var(--vv-surface); border: 1px solid var(--vv-border); border-radius: var(--vv-radius); padding: var(--vv-pad); }
+.vv-overall { display: flex; flex-direction: column; gap: 8px; }
+.vv-overall__text { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; color: var(--vv-muted); }
+.vv-overall__pct { font-size: 1.6rem; font-weight: 650; color: var(--vv-text); font-variant-numeric: tabular-nums; }
+
+/* banners */
+.vv-banner { border-radius: var(--vv-radius); padding: 12px var(--vv-pad); border: 1px solid; }
+.vv-banner__title { font-weight: 650; }
+.vv-banner__text { margin-top: 2px; }
+.vv-banner--stall { background: var(--vv-warn-bg); border-color: var(--vv-warn); color: var(--vv-warn); }
+.vv-result[data-state="ok"] { background: var(--vv-ok-bg); border-color: var(--vv-ok); color: var(--vv-ok); }
+.vv-result[data-state="failed"] { background: var(--vv-err-bg); border-color: var(--vv-err); color: var(--vv-err); }
+.vv-result__detail { margin-top: 4px; color: var(--vv-text); font-size: .92rem; }
+
+/* tasks */
+.vv-tasks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.vv-task { background: var(--vv-surface); border: 1px solid var(--vv-border); border-radius: var(--vv-radius); padding: 12px var(--vv-pad); display: flex; flex-direction: column; gap: 8px; }
+.vv-task[data-state="pending"] .vv-task__name { color: var(--vv-muted); }
+.vv-task[data-state="failed"] { border-color: var(--vv-err); }
+.vv-task[data-stalled] { border-color: var(--vv-warn); }
+.vv-task__head { display: flex; align-items: center; gap: 10px; }
+.vv-task__name { font-weight: 600; flex: 1 1 auto; min-width: 0; }
+.vv-task__pct { font-variant-numeric: tabular-nums; font-family: var(--vv-mono); min-width: 4.5ch; text-align: right; }
+.vv-task__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; color: var(--vv-muted); font-size: .9rem; }
+.vv-task__progress { font-variant-numeric: tabular-nums; }
+.vv-task__counters { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.vv-task__time { margin-left: auto; font-family: var(--vv-mono); }
+.vv-task__message { color: var(--vv-muted); font-size: .9rem; overflow-wrap: anywhere; }
+.vv-task[data-state="failed"] .vv-task__message { color: var(--vv-err); }
+.vv-task__stall { color: var(--vv-warn); font-size: .9rem; font-weight: 600; }
+
+.vv-counter { display: inline-flex; gap: 6px; padding: 1px 8px; border-radius: 6px; background: var(--vv-surface-2); border: 1px solid var(--vv-border); font-size: .85rem; }
+.vv-counter__name { color: var(--vv-muted); }
+.vv-counter__value { color: var(--vv-text); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* missing chunks */
+.vv-missing { display: flex; flex-direction: column; gap: 8px; }
+.vv-missing__head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.vv-missing__title { margin: 0; font-size: 1rem; font-weight: 650; }
+.vv-missing__summary { color: var(--vv-muted); }
+.vv-missing[data-state="some"] .vv-missing__summary { color: var(--vv-warn); font-weight: 600; }
+.vv-missing[data-state="none"] .vv-missing__summary { color: var(--vv-ok); }
+.vv-missing__list { display: flex; flex-wrap: wrap; gap: 6px; font-family: var(--vv-mono); font-size: .85rem; }
+.vv-missing__item { padding: 1px 8px; border-radius: 6px; background: var(--vv-warn-bg); border: 1px solid var(--vv-warn); color: var(--vv-warn); }
+.vv-missing__more { color: var(--vv-muted); align-self: center; }
+
+/* footer */
+.vv-footer { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; color: var(--vv-muted); font-size: .85rem; }
+.vv-conn[data-state="ok"]::before { content: "\25CF  "; color: var(--vv-ok); }
+.vv-conn[data-state="waiting"]::before { content: "\25CB  "; }
+.vv-conn[data-state="error"]::before { content: "\25CF  "; color: var(--vv-err); }
+.vv-conn[data-state="error"] { color: var(--vv-err); }
+
+/* controls (app window only) */
+.vv-controls { display: flex; flex-direction: column; gap: 12px; }
+.vv-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.vv-row > label { min-width: 7.5rem; color: var(--vv-muted); }
+.vv-path { color: var(--vv-muted); font-family: var(--vv-mono); font-size: .88rem; overflow-wrap: anywhere; flex: 1 1 14rem; }
+.vv-btn { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--vv-border); background: var(--vv-surface-2); color: var(--vv-text); cursor: pointer; }
+.vv-btn:hover:not(:disabled) { border-color: var(--vv-accent); }
+.vv-btn:disabled { opacity: .5; cursor: not-allowed; }
+.vv-btn--primary { background: var(--vv-accent); border-color: var(--vv-accent); color: #fff; font-weight: 600; }
+.vv-btn--danger { color: var(--vv-err); border-color: var(--vv-err); }
+.vv-input { font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--vv-border); background: var(--vv-bg); color: var(--vv-text); min-width: 16rem; }
+.vv-tabs { display: flex; gap: 6px; }
+.vv-tab[aria-selected="true"] { background: var(--vv-accent); border-color: var(--vv-accent); color: #fff; }
+.vv-list { margin: 0; padding-left: 1.2rem; font-family: var(--vv-mono); font-size: .85rem; color: var(--vv-muted); overflow-wrap: anywhere; }
+.vv-msg { padding: 8px 12px; border-radius: 8px; border: 1px solid var(--vv-border); }
+.vv-msg[data-kind="error"] { color: var(--vv-err); background: var(--vv-err-bg); border-color: var(--vv-err); }
+.vv-msg[data-kind="ok"] { color: var(--vv-ok); background: var(--vv-ok-bg); border-color: var(--vv-ok); }
+.vv-outputs h2, .vv-confirm h2 { margin: 0 0 6px; font-size: 1rem; font-weight: 650; }
+.vv-confirm { border-color: var(--vv-err); }
+
+/* upload log (app window only) */
+.vv-ulog { display: flex; flex-direction: column; gap: 10px; }
+.vv-ulog__title { margin: 0; font-size: 1rem; font-weight: 650; }
+.vv-ulog__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.vv-ulog__row { background: var(--vv-surface-2); border: 1px solid var(--vv-border); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.vv-ulog__head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.vv-ulog__name { font-weight: 600; flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.vv-ulog__meta { color: var(--vv-muted); font-size: .88rem; overflow-wrap: anywhere; }
+.vv-ulog__url { font-family: var(--vv-mono); font-size: .88rem; overflow-wrap: anywhere; }
+.vv-ulog__url[data-state="none"] { color: var(--vv-muted); font-family: var(--vv-font); }
+.vv-ulog__empty { color: var(--vv-muted); margin: 0; }
+
+/* top-level tabs */
+.vv-nav { display: flex; gap: 4px; border-bottom: 1px solid var(--vv-border); }
+.vv-nav__tab { font: inherit; padding: 8px 14px; border: 0; border-bottom: 3px solid transparent; background: none; color: var(--vv-muted); cursor: pointer; }
+.vv-nav__tab[aria-selected="true"] { border-bottom-color: var(--vv-accent); color: var(--vv-text); font-weight: 600; }
+.vv-panel { display: flex; flex-direction: column; gap: var(--vv-gap); }
+
+/* encode: destination */
+.vv-msg[data-kind="warn"] { color: var(--vv-warn); background: var(--vv-warn-bg); border-color: var(--vv-warn); }
+
+/* viewer tab */
+.vv-view__name { font: inherit; font-weight: 600; text-align: left; background: none; border: 0; padding: 0; color: var(--vv-accent); cursor: pointer; flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.vv-view__pre { margin: 0; max-height: 20rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: .85rem/1.45 var(--vv-mono); background: var(--vv-surface-2); border: 1px solid var(--vv-border); border-radius: 8px; padding: 10px 12px; }
+.vv-view__img { max-width: 100%; max-height: 24rem; align-self: flex-start; }
+
+/* decode: log picker */
+.vv-logpick { flex: 1 1 20rem; min-width: 0; }
+
+/* upload tab */
+.upl-count { display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--vv-border); background: var(--vv-surface-2); color: var(--vv-muted); font-size: .85rem; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.upl-count[data-state="warn"] { color: var(--vv-warn); background: var(--vv-warn-bg); border-color: var(--vv-warn); }
+.upl-count[data-state="full"] { color: var(--vv-err); background: var(--vv-err-bg); border-color: var(--vv-err); }
+.upl-yt { font-family: var(--vv-mono); font-size: .88rem; overflow-wrap: anywhere; flex: 1 1 14rem; min-height: var(--vv-ctl-h); display: flex; align-items: center; }
+.upl-bar { height: 8px; }
+.upl-url { font-family: var(--vv-mono); font-size: .88rem; overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: reduce) { .vv-bar__fill { transition: none; } }
+@media (max-width: 520px) { .vv-task__time { margin-left: 0; } }
+
+/* ===== HiddenPixel redesign: chrome, cards, task window ===== */
+:root { --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --ed-label-w: 7rem; }
+:focus-visible { outline: 2px solid var(--vv-accent); outline-offset: 2px; }
+.vv-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.vv-btn--primary { color: var(--vv-on-accent); }
+.vv-bar__fill { transition: width .3s ease-out, background-color .3s ease; }
+
+/* chips: Pending/Waiting muted, Running accent, Done/Complete ok, Failed danger */
+.vv-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; font-size: .8rem; font-weight: 600; line-height: 1.4; }
+.vv-chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.vv-chip[data-state="running"] { color: var(--vv-accent-ink); background: var(--vv-accent-bg); border-color: var(--vv-accent); }
+.vv-chip[data-state="running"]::before { animation: vv-pulse 1.4s ease-in-out infinite; }
+.vv-chip--warn { color: var(--vv-warn); background: var(--vv-warn-bg); border-color: var(--vv-warn); font-size: .8rem; font-weight: 600; }
+@keyframes vv-pulse { 50% { opacity: .35; } }
+
+/* pinned top: header, tabs, thin overall bar */
+.vv-top { position: sticky; top: 0; z-index: 30; background: var(--vv-bg); }
+.vv-top__inner { max-width: 960px; margin: 0 auto; padding: 0 var(--s4); }
+.vv-header { padding: var(--s3) 0 var(--s2); }
+.vv-title { font-size: 1.25rem; }
+.vv-header__meta { gap: var(--s3); flex-wrap: wrap; }
+.vv-nav { border-bottom: 0; overflow-x: auto; }
+.vv-nav__tab { white-space: nowrap; }
+.vv-bar--overall, .vv-bar--overall .vv-bar__fill { border-radius: 0; }
+.vv-prog { display: flex; align-items: baseline; gap: var(--s3); padding: var(--s2) 0; }
+.vv-overall__pct { font-size: 1rem; font-weight: 650; font-variant-numeric: tabular-nums; min-width: 4ch; }
+.vv-prog__step { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vv-prog__detail { color: var(--vv-muted); white-space: nowrap; }
+.vv-top .vv-banner--stall { display: flex; flex-wrap: wrap; gap: 2px var(--s3); padding: 6px var(--s3); margin-bottom: var(--s2); font-size: .9rem; }
+.vv-top .vv-banner__text { margin: 0; color: var(--vv-text); }
+.vv-app { max-width: 960px; padding: var(--s4) var(--s4) 32px; }
+
+/* Tasks button + badge */
+.vv-tasks-btn { display: inline-flex; align-items: center; gap: var(--s2); height: var(--vv-ctl-h); padding: 0 14px; }
+.vv-tasks-btn[aria-expanded="true"] { border-color: var(--vv-accent); }
+.vv-badge { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--vv-accent); color: var(--vv-on-accent); font-size: .75rem; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums; }
+
+/* sliding task panel */
+.vv-drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(26rem, 100%); z-index: 50; display: flex; flex-direction: column; background: var(--vv-surface); border-left: 1px solid var(--vv-border); box-shadow: -8px 0 24px rgba(0,0,0,.18); transform: translateX(100%); visibility: hidden; transition: transform .22s ease, visibility 0s linear .22s; }
+.vv-drawer.is-open { transform: none; visibility: visible; transition: transform .22s ease, visibility 0s; }
+.vv-drawer__head { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--vv-border); }
+.vv-drawer__title { margin: 0; font-size: 1.05rem; font-weight: 650; }
+.vv-drawer__sum { flex: 1; color: var(--vv-muted); font-size: .88rem; text-align: right; }
+.vv-drawer__body { flex: 1; overflow-y: auto; padding: var(--s4); }
+.vv-icon-btn { width: var(--vv-ctl-h); height: var(--vv-ctl-h); padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.vv-tasks__empty { margin: 0; color: var(--vv-muted); }
+.vv-task { background: var(--vv-surface-2); }
+.vv-task__head { flex-wrap: wrap; }
+.vv-task__name { flex: 1 1 8rem; overflow-wrap: anywhere; }
+.vv-task .vv-bar { height: 8px; }
+
+/* encode / decode cards */
+.ed-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: var(--vv-gap); }
+.ed-card--run { grid-column: 1 / -1; }
+.ed-card { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; background: var(--vv-surface); border: 1px solid var(--vv-border); border-radius: var(--vv-radius); padding: var(--s4); }
+.ed-card__title { margin: 0; font-size: 1rem; font-weight: 650; }
+.ed-pane, .ed-wrap { display: flex; flex-direction: column; gap: var(--s3); }
+.ed-field { display: grid; grid-template-columns: var(--ed-label-w) minmax(0, 1fr); column-gap: var(--s3); row-gap: 6px; align-items: start; }
+.ed-field--full { grid-template-columns: minmax(0, 1fr); }
+.ed-label { display: flex; align-items: center; min-height: var(--vv-ctl-h); color: var(--vv-muted); font-weight: 600; }
+.ed-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); min-width: 0; }
+.ed-ctl--col { flex-direction: column; align-items: flex-start; }
+.ed-ctl > .vv-input { flex: 1 1 9rem; }
+.ed-hint { grid-column: 2; margin: 0; color: var(--vv-muted); font-size: .88rem; }
+.ed-field > .ed-callout { grid-column: 2; }
+.ed-sub { display: flex; flex-direction: column; gap: var(--s3); padding-left: var(--s3); border-left: 2px solid var(--vv-border); }
+.ed-card .vv-btn, .ed-footer .vv-btn { height: var(--vv-ctl-h); padding: 0 14px; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+.ed-card .vv-input, .ed-footer .vv-input { height: var(--vv-ctl-h); padding: 0 10px; min-width: 0; }
+.ed-card .vv-path { flex: 0 1 auto; }
+.vv-btn--quiet { background: transparent; color: var(--vv-muted); }
+.vv-btn--quiet:hover:not(:disabled) { color: var(--vv-text); }
+.ed-check { display: inline-flex; align-items: center; gap: var(--s2); min-height: var(--vv-ctl-h); cursor: pointer; }
+.ed-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--vv-accent); }
+.ed-files { list-style: none; margin: 0; padding: var(--s2) var(--s3); max-height: 9rem; overflow: auto; background: var(--vv-bg); border: 1px solid var(--vv-border); border-radius: 8px; }
+.ed-files:empty::before { content: "No files or folders added yet."; font-family: var(--vv-font); color: var(--vv-muted); }
+.ed-card--run .ed-ctl > .vv-input { flex: 1 1 14rem; }
+.ed-card--run #vv-start { min-width: 9rem; font-weight: 600; }
+
+/* segmented Encode / Decode switch */
+.ed-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 2px; background: var(--vv-surface-2); border: 1px solid var(--vv-border); border-radius: 10px; }
+.ed-card .ed-seg .vv-tab { height: 30px; border: 0; border-radius: 8px; background: transparent; color: var(--vv-muted); font-weight: 600; }
+.ed-card .ed-seg .vv-tab[aria-selected="true"] { background: var(--vv-accent); color: var(--vv-on-accent); }
+.ed-card .ed-seg .vv-tab:hover:not(:disabled):not([aria-selected="true"]) { background: var(--vv-surface); color: var(--vv-text); }
+
+/* callouts */
+.ed-callout { display: flex; gap: 10px; align-items: flex-start; padding: 10px var(--s3); border: 1px solid var(--vv-border); border-left: 4px solid var(--vv-muted); border-radius: 8px; background: var(--vv-surface-2); color: var(--vv-text); font-size: .92rem; }
+.ed-callout::before { content: "i"; flex: none; width: 18px; height: 18px; border: 1.5px solid currentColor; border-radius: 50%; display: grid; place-items: center; font: 700 .72rem/1 var(--vv-font); color: var(--vv-muted); }
+.ed-callout[data-kind="warn"] { color: var(--vv-text); background: var(--vv-warn-bg); border-color: var(--vv-warn); }
+.ed-callout[data-kind="warn"]::before { content: "!"; color: var(--vv-warn); }
+.ed-callout[data-kind="error"] { color: var(--vv-text); background: var(--vv-err-bg); border-color: var(--vv-err); }
+.ed-callout[data-kind="error"]::before { content: "\00d7"; color: var(--vv-err); }
+.ed-callout[data-kind="ok"] { color: var(--vv-text); background: var(--vv-ok-bg); border-color: var(--vv-ok); }
+.ed-callout[data-kind="ok"]::before { content: "\2713"; color: var(--vv-ok); }
+
+/* footer card */
+.ed-footer__bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); }
+.ed-footer__keep { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); flex: 1 1 auto; min-width: 0; }
+.ed-footer__danger { margin-left: auto; padding-left: var(--s4); border-left: 1px solid var(--vv-border); }
+.ed-footer .vv-btn--danger:hover:not(:disabled) { background: var(--vv-err-bg); }
+.vv-confirm { background: var(--vv-err-bg); }
+
+@media (max-width: 719px) {
+  .ed-grid { grid-template-columns: minmax(0, 1fr); }
+  .ed-card--run { grid-column: auto; }
+  .vv-drawer { width: 100%; border-left: 0; }
+  .ed-footer__danger { margin-left: 0; width: 100%; padding: var(--s3) 0 0; border-left: 0; border-top: 1px solid var(--vv-border); }
+}
+@media (max-width: 640px) { .vv-mode, .vv-prog__detail { display: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .vv-drawer, .vv-drawer.is-open { transition: none; }
+  .vv-chip[data-state="running"]::before { animation: none; }
+}
+
+/* ===== Upload log: search, filters, cards ===== */
+:root[data-theme="dark"] .vv-input { color-scheme: dark; }
+:root[data-theme="light"] .vv-input { color-scheme: light; }
+
+.ulog-bar { display: flex; flex-direction: column; gap: var(--s3); padding-bottom: var(--s3); border-bottom: 1px solid var(--vv-border); }
+.ulog-search { position: relative; }
+.ulog-search svg { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--vv-muted); pointer-events: none; }
+.ulog-search .vv-input { width: 100%; min-width: 0; height: var(--vv-ctl-h); padding: 0 10px 0 34px; }
+.ulog-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: var(--s3); align-items: end; }
+.ulog-f { display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
+.ulog-f > label, .ulog-flabel { color: var(--vv-muted); font-size: .85rem; font-weight: 600; }
+.ulog-f .vv-input { width: 100%; min-width: 0; height: var(--vv-ctl-h); padding: 0 10px; }
+.ulog-f--size { grid-column: span 2; }
+.ulog-size { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: var(--s2); align-items: center; color: var(--vv-muted); }
+.ulog-size .vv-input { width: auto; }
+.ulog-size input.vv-input { width: 100%; }
+.ulog-meta { display: flex; justify-content: space-between; align-items: center; gap: var(--s3); flex-wrap: wrap; }
+.ulog-count { color: var(--vv-muted); font-variant-numeric: tabular-nums; }
+.ulog-meta .vv-btn, .ulog-empty .vv-btn, .vv-ulog__row .vv-btn { height: var(--vv-ctl-h); padding: 0 14px; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+
+.ulog-empty { display: flex; flex-direction: column; align-items: center; gap: var(--s3); padding: var(--s5) var(--s4); text-align: center; border: 1px dashed var(--vv-border); border-radius: var(--vv-radius); }
+.ulog-empty p { margin: 0; font-weight: 600; color: var(--vv-text); }
+
+.vv-ulog__row { border-left: 4px solid var(--vv-border); padding: var(--s3) var(--s4); gap: var(--s2); }
+.vv-ulog__row[data-state="uploaded"] { border-left-color: var(--vv-ok); }
+.vv-ulog__row .vv-input { height: var(--vv-ctl-h); padding: 0 10px; min-width: 0; }
+.vv-ulog__name { font-size: 1.02rem; font-weight: 650; }
+.ulog-metaline { display: flex; flex-wrap: wrap; align-items: baseline; }
+.ulog-metaline > span + span::before { content: "\00b7"; margin: 0 .55em; }
+.ulog-id { font-family: var(--vv-mono); color: var(--vv-text); user-select: all; }
+.ulog-fname { overflow-wrap: anywhere; }
+.ulog-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--s3); }
+.ulog-status .vv-ulog__url { flex: 1 1 14rem; min-width: 0; user-select: all; }
+.vv-ulog__url[data-state="set"] { color: var(--vv-accent-ink); }
+.ulog-linkrow { padding-top: var(--s1); }
+
+@media (max-width: 520px) { .ulog-f--size { grid-column: auto; } }
+
+/* ===== Upload tab: card form ===== */
+.ed-seg--3 { grid-template-columns: repeat(3, 1fr); }
+.upl-seg { flex: 1 1 18rem; max-width: 24rem; }
+.ed-card .ed-seg .vv-tab[aria-checked="true"] { background: var(--vv-accent); color: var(--vv-on-accent); }
+.ed-card .ed-seg .vv-tab[data-value="public"][aria-checked="true"] { background: var(--vv-warn); }
+.ed-card .ed-seg .vv-tab[role="radio"]:hover:not(:disabled):not([aria-checked="true"]) { background: var(--vv-surface); color: var(--vv-text); }
+#upload-panel #upl-go { min-width: 9rem; font-weight: 600; }
+#upload-panel #upl-progress { font-variant-numeric: tabular-nums; }
+@media (max-width: 520px) {
+  #upload-panel .ed-field { grid-template-columns: minmax(0, 1fr); }
+  #upload-panel .ed-field > .ed-callout { grid-column: 1; }
+  #upload-panel .ed-label { min-height: 0; }
+  #upload-panel .ed-label--spacer { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="vv-top" id="vv-top">
+  <div class="vv-top__inner">
+    <header class="vv-header">
+      <div class="vv-header__title">
+        <h1 class="vv-title">HiddenPixel</h1>
+        <span class="vv-mode" id="vv-mode">Waiting for status</span>
+      </div>
+      <div class="vv-header__meta">
+        <span class="vv-chip" id="vv-run-state" data-state="pending">Waiting</span>
+        <span class="vv-elapsed">Elapsed <strong id="vv-elapsed">0:00</strong></span>
+        <button class="vv-btn vv-tasks-btn" id="vv-tasks-btn" type="button" aria-expanded="false" aria-controls="vv-tasks-panel">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2 4h12M2 8h12M2 12h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/></svg>
+          <span>Tasks</span>
+          <span class="vv-badge" id="vv-tasks-badge" hidden><span id="vv-tasks-count">0</span><span class="vv-sr"> running</span></span>
+        </button>
+      </div>
+    </header>
+    <nav class="vv-nav" role="tablist" aria-label="Pages">
+      <button class="vv-nav__tab" id="tab-encode" type="button" role="tab" aria-selected="true" aria-controls="panel-encode">Encode / Decode</button>
+      <button class="vv-nav__tab" id="tab-log" type="button" role="tab" aria-selected="false" aria-controls="panel-log">Upload log</button>
+      <button class="vv-nav__tab" id="tab-upload" type="button" role="tab" aria-selected="false" aria-controls="panel-upload">Upload</button>
+      <button class="vv-nav__tab" id="tab-viewer" type="button" role="tab" aria-selected="false" aria-controls="panel-viewer">Viewer</button>
+    </nav>
+  </div>
+  <div class="vv-bar vv-bar--overall" id="vv-overall-bar" data-state="pending" role="progressbar"
+       aria-label="Overall progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+    <div class="vv-bar__fill" id="vv-overall-fill"></div>
+  </div>
+  <div class="vv-top__inner">
+    <div class="vv-prog">
+      <span class="vv-overall__pct" id="vv-overall-pct">0%</span>
+      <span class="vv-prog__step" id="vv-step">Idle</span>
+      <span class="vv-prog__detail" id="vv-overall-detail">No tasks yet</span>
+    </div>
+    <div class="vv-banner vv-banner--stall" id="vv-stall" role="alert" hidden>
+      <div class="vv-banner__title">Progress may have stalled</div>
+      <div class="vv-banner__text" id="vv-stall-text"></div>
+    </div>
+  </div>
+</div>
+
+<main class="vv-app" id="vv-app">
+  <section class="vv-panel" id="panel-encode" role="tabpanel" aria-labelledby="tab-encode">
+  <div class="vv-banner vv-result" id="vv-result" role="status" hidden>
+    <div class="vv-banner__title" id="vv-result-title"></div>
+    <div class="vv-banner__text" id="vv-result-text"></div>
+    <div class="vv-result__detail" id="vv-result-detail"></div>
+  </div>
+
+  <section class="vv-controls ed-grid" id="vv-controls" hidden aria-label="Encode and decode controls">
+
+    <section class="ed-card ed-card--source" aria-labelledby="ed-source-title">
+      <h2 class="ed-card__title" id="ed-source-title">Source</h2>
+      <div class="vv-tabs ed-seg" role="tablist" aria-label="Mode">
+        <button class="vv-btn vv-tab" id="vv-tab-encode" role="tab" aria-selected="true" aria-controls="vv-pane-encode" type="button">Encode</button>
+        <button class="vv-btn vv-tab" id="vv-tab-decode" role="tab" aria-selected="false" aria-controls="vv-pane-decode" type="button">Decode</button>
+      </div>
+      <div id="vv-pane-encode" class="vv-controls ed-pane">
+        <div class="ed-field" role="group" aria-labelledby="ed-lbl-input">
+          <span class="ed-label" id="ed-lbl-input">Input</span>
+          <div class="ed-ctl">
+            <button class="vv-btn" id="vv-add-files" type="button">Add files&hellip;</button>
+            <button class="vv-btn" id="vv-add-folder" type="button">Add folder&hellip;</button>
+            <button class="vv-btn vv-btn--quiet" id="vv-clear" type="button">Clear</button>
+          </div>
+        </div>
+        <ul class="vv-list ed-files" id="vv-inputs" aria-label="Selected input"></ul>
+      </div>
+      <div id="vv-pane-decode" class="vv-controls ed-pane" hidden>
+        <div class="ed-field">
+          <label class="ed-label" for="vv-video">Video or link</label>
+          <div class="ed-ctl">
+            <input class="vv-input" id="vv-video" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="Paste a YouTube link or video ID, or browse for a file">
+            <button class="vv-btn" id="vv-pick-video" type="button">Browse&hellip;</button>
+          </div>
+        </div>
+        <div class="ed-field">
+          <label class="ed-label" for="vv-log-pick">Or pick from upload log</label>
+          <div class="ed-ctl"><select class="vv-input vv-logpick" id="vv-log-pick"></select></div>
+          <div class="vv-msg ed-callout" id="vv-log-pick-err" data-kind="error" role="alert" hidden></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="ed-card ed-card--output" aria-labelledby="ed-output-title">
+      <h2 class="ed-card__title" id="ed-output-title">Output</h2>
+      <div class="ed-field" id="vv-loc-row">
+        <span class="ed-label">Location</span>
+        <div class="ed-ctl ed-ctl--col">
+          <button class="vv-btn" id="vv-pick-loc" type="button">Choose folder&hellip;</button>
+          <span class="vv-path" id="vv-loc">No folder chosen. Results are saved inside it.</span>
+        </div>
+      </div>
+
+      <div class="ed-wrap" id="ed-out-encode">
+        <div class="ed-field" id="vv-dest" role="radiogroup" aria-labelledby="ed-lbl-dest">
+          <span class="ed-label" id="ed-lbl-dest">Destination</span>
+          <div class="ed-ctl ed-ctl--col">
+            <label class="ed-check"><input type="radio" name="vv-dest" value="save" checked> Save to folder</label>
+            <label class="ed-check"><input type="radio" name="vv-dest" value="upload"> Upload to YouTube only</label>
+            <label class="ed-check"><input type="radio" name="vv-dest" value="both"> Save and upload</label>
+          </div>
+        </div>
+        <div class="vv-msg ed-callout" id="vv-dest-warn" data-kind="warn" role="alert" hidden>Upload only: the local copy is deleted after YouTube confirms the upload. The data will then exist only on YouTube. Keep your passphrase safe.</div>
+        <div class="vv-controls ed-sub" id="vv-dest-yt" hidden>
+          <div class="ed-field">
+            <label class="ed-label" for="vv-dest-privacy">Privacy</label>
+            <div class="ed-ctl">
+              <select class="vv-input" id="vv-dest-privacy">
+                <option value="unlisted" selected>Unlisted</option>
+                <option value="private">Private</option>
+                <option value="public">Public</option>
+              </select>
+            </div>
+          </div>
+          <div class="ed-field ed-field--full" id="vv-dest-public-row" hidden>
+            <label class="ed-check"><input type="checkbox" id="vv-dest-public-ok"> I understand this makes the video public</label>
+          </div>
+          <div class="ed-field">
+            <label class="ed-label" for="vv-dest-account">Account</label>
+            <div class="ed-ctl"><input class="vv-input" id="vv-dest-account" type="text" value="main" autocomplete="off" spellcheck="false"></div>
+          </div>
+        </div>
+        <div class="ed-field">
+          <label class="ed-label" for="vv-mode-sel">Upload mode</label>
+          <div class="ed-ctl">
+            <select class="vv-input" id="vv-mode-sel">
+              <option value="A">A - save files for manual upload</option>
+              <option value="B" disabled>B - YouTube upload (not available yet)</option>
+            </select>
+          </div>
+        </div>
+        <div class="ed-field">
+          <span class="ed-label">Compression</span>
+          <div class="ed-ctl"><label class="ed-check"><input type="checkbox" id="vv-compress" checked> Compress (zstd)</label></div>
+        </div>
+      </div>
+
+      <div class="ed-wrap" id="ed-out-decode" hidden>
+        <div class="ed-field" id="vv-save-row" hidden>
+          <span class="ed-label">Save folder</span>
+          <div class="ed-ctl ed-ctl--col">
+            <button class="vv-btn" id="vv-pick-save" type="button">Choose save folder&hellip;</button>
+            <span class="vv-path" id="vv-save-path"></span>
+          </div>
+        </div>
+        <div class="vv-msg ed-callout" id="vv-save-note" data-kind="warn" role="alert" hidden></div>
+      </div>
+    </section>
+
+    <section class="ed-card ed-card--run" aria-labelledby="ed-run-title">
+      <h2 class="ed-card__title" id="ed-run-title">Run</h2>
+      <div class="ed-field">
+        <label class="ed-label" for="vv-pass">Passphrase</label>
+        <div class="ed-ctl">
+          <input class="vv-input" id="vv-pass" type="password" autocomplete="off" spellcheck="false">
+          <button class="vv-btn vv-btn--primary" id="vv-start" type="button">Start encode</button>
+        </div>
+        <p class="ed-hint">Kept in memory for this job only. It is never saved to disk.</p>
+      </div>
+      <div class="vv-msg ed-callout" id="vv-msg" role="status" hidden></div>
+      <div class="vv-msg ed-callout" id="vv-dest-status" role="status" hidden></div>
+      <div class="upl-url" id="vv-dest-url" hidden></div>
+    </section>
+  </section>
+
+  <section class="vv-card vv-missing" id="vv-missing" data-state="none" hidden aria-label="Missing chunks">
+    <div class="vv-missing__head">
+      <h2 class="vv-missing__title">Missing chunks</h2>
+      <span class="vv-missing__summary" id="vv-missing-summary"></span>
+    </div>
+    <div class="vv-missing__list" id="vv-missing-list"></div>
+  </section>
+
+  <section class="vv-card vv-outputs" id="vv-outputs" hidden aria-label="Saved files">
+    <h2>Saved files</h2>
+    <div class="vv-path" id="vv-out-dir"></div>
+    <ul class="vv-list" id="vv-out-files"></ul>
+    <ul class="vv-list" id="vv-out-warn"></ul>
+  </section>
+
+  <section class="vv-card vv-controls ed-footer" id="vv-session" hidden aria-label="Session">
+    <div class="ed-footer__bar">
+      <div class="ed-footer__keep">
+        <button class="vv-btn" id="vv-save" type="button">Save</button>
+        <button class="vv-btn" id="vv-save-exit" type="button">Save and exit</button>
+        <span class="vv-path" id="vv-created"></span>
+      </div>
+      <div class="ed-footer__danger">
+        <button class="vv-btn vv-btn--danger" id="vv-del" type="button">Delete and exit</button>
+      </div>
+    </div>
+    <div class="vv-card vv-confirm" id="vv-confirm" hidden>
+      <h2>Delete everything this session created?</h2>
+      <div>Only the folders listed below are removed. Type <strong>DELETE</strong> to confirm.</div>
+      <ul class="vv-list" id="vv-del-list"></ul>
+      <div class="vv-row">
+        <input class="vv-input" id="vv-del-text" type="text" autocomplete="off" spellcheck="false" aria-label="Type DELETE">
+        <button class="vv-btn vv-btn--danger" id="vv-del-go" type="button">Delete</button>
+        <button class="vv-btn" id="vv-del-cancel" type="button">Cancel</button>
+      </div>
+      <ul class="vv-list" id="vv-del-report"></ul>
+    </div>
+  </section>
+
+  </section><!-- /panel-encode -->
+
+  <section class="vv-panel" id="panel-log" role="tabpanel" aria-labelledby="tab-log" hidden>
+  <section class="vv-card vv-ulog" id="upload-log-panel" hidden aria-label="Upload log">
+    <h2 class="vv-ulog__title">Upload log</h2>
+    <div class="vv-msg" id="upload-log-error" data-kind="error" role="alert" hidden></div>
+
+    <div class="ulog-bar" id="ulog-bar" role="search" aria-label="Search and filter vaults">
+      <div class="ulog-search">
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/></svg>
+        <input class="vv-input" id="ulog-search" type="search" autocomplete="off" spellcheck="false"
+               placeholder="Search title, link, video ID, file name or file ID" aria-label="Search vaults">
+      </div>
+      <div class="ulog-filters">
+        <div class="ulog-f">
+          <label for="ulog-status">Upload status</label>
+          <select class="vv-input" id="ulog-status">
+            <option value="all" selected>All</option>
+            <option value="uploaded">Uploaded</option>
+            <option value="not">Not uploaded</option>
+          </select>
+        </div>
+        <div class="ulog-f">
+          <label for="ulog-from">From</label>
+          <input class="vv-input" id="ulog-from" type="date">
+        </div>
+        <div class="ulog-f">
+          <label for="ulog-to">To</label>
+          <input class="vv-input" id="ulog-to" type="date">
+        </div>
+        <div class="ulog-f ulog-f--size" role="group" aria-labelledby="ulog-size-lbl">
+          <span class="ulog-flabel" id="ulog-size-lbl">Size</span>
+          <div class="ulog-size">
+            <input class="vv-input" id="ulog-min" type="number" min="0" step="any" inputmode="decimal" placeholder="Min" aria-label="Minimum size">
+            <span aria-hidden="true">to</span>
+            <input class="vv-input" id="ulog-max" type="number" min="0" step="any" inputmode="decimal" placeholder="Max" aria-label="Maximum size">
+            <select class="vv-input" id="ulog-unit" aria-label="Size unit">
+              <option value="MB" selected>MB</option>
+              <option value="GB">GB</option>
+            </select>
+          </div>
+        </div>
+        <div class="ulog-f">
+          <label for="ulog-sort">Sort</label>
+          <select class="vv-input" id="ulog-sort">
+            <option value="newest" selected>Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="title">Title A to Z</option>
+            <option value="largest">Largest first</option>
+            <option value="smallest">Smallest first</option>
+          </select>
+        </div>
+      </div>
+      <div class="ulog-meta">
+        <span class="ulog-count" id="ulog-count" role="status" aria-live="polite"></span>
+        <button class="vv-btn vv-btn--quiet" id="ulog-clear" type="button">Clear filters</button>
+      </div>
+    </div>
+
+    <p class="vv-ulog__empty" id="upload-log-empty" hidden>No videos logged yet.</p>
+    <div class="ulog-empty" id="ulog-nomatch" hidden>
+      <p>No vaults match these filters</p>
+      <button class="vv-btn" id="ulog-nomatch-clear" type="button">Clear filters</button>
+    </div>
+    <ul class="vv-ulog__list" id="upload-log-list"></ul>
+  </section>
+  </section><!-- /panel-log -->
+
+  <section class="vv-panel" id="panel-upload" role="tabpanel" aria-labelledby="tab-upload" hidden>
+  <section class="vv-card vv-controls ed-card" id="upload-panel" aria-label="Upload to YouTube">
+    <h2 class="vv-ulog__title ed-card__title">Upload to YouTube</h2>
+    <div class="vv-msg ed-callout" id="upl-msg" data-kind="error" role="alert" hidden></div>
+    <div class="ed-field">
+      <label class="ed-label" for="upl-entry">Vault to upload</label>
+      <div class="ed-ctl"><select class="vv-input" id="upl-entry"></select></div>
+    </div>
+    <div class="ed-field">
+      <label class="ed-label" for="upl-title">Log title</label>
+      <div class="ed-ctl">
+        <input class="vv-input" id="upl-title" type="text" maxlength="100" autocomplete="off" spellcheck="false">
+        <span class="upl-count" id="upl-count" data-state="ok">100 characters remaining</span>
+      </div>
+    </div>
+    <div class="ed-field">
+      <span class="ed-label">YouTube title</span>
+      <div class="ed-ctl"><span class="upl-yt" id="upl-yt-title"></span></div>
+    </div>
+    <div class="ed-field">
+      <span class="ed-label" id="upl-lbl-privacy">Privacy</span>
+      <div class="ed-ctl">
+        <div class="ed-seg ed-seg--3 upl-seg" id="upl-seg" role="radiogroup" aria-labelledby="upl-lbl-privacy">
+          <button class="vv-btn vv-tab" type="button" role="radio" aria-checked="true" data-value="unlisted" tabindex="0">Unlisted</button>
+          <button class="vv-btn vv-tab" type="button" role="radio" aria-checked="false" data-value="private" tabindex="-1">Private</button>
+          <button class="vv-btn vv-tab" type="button" role="radio" aria-checked="false" data-value="public" tabindex="-1">Public</button>
+        </div>
+        <select class="vv-input" id="upl-privacy" hidden aria-hidden="true" tabindex="-1">
+          <option value="unlisted" selected>Unlisted</option>
+          <option value="private">Private</option>
+          <option value="public">Public</option>
+        </select>
+      </div>
+      <div class="ed-callout" id="upl-public-row" data-kind="warn" hidden>
+        <label class="ed-check"><input type="checkbox" id="upl-public-ok"> I understand this makes the video public</label>
+      </div>
+    </div>
+    <div class="ed-field">
+      <label class="ed-label" for="upl-account">Account</label>
+      <div class="ed-ctl"><input class="vv-input" id="upl-account" type="text" value="main" autocomplete="off" spellcheck="false"></div>
+    </div>
+    <div class="ed-field">
+      <span class="ed-label ed-label--spacer" aria-hidden="true"></span>
+      <div class="ed-ctl"><button class="vv-btn vv-btn--primary" id="upl-go" type="button">Upload</button></div>
+    </div>
+    <div class="vv-bar upl-bar" id="upl-bar" data-state="running" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+      <div class="vv-bar__fill upl-bar__fill" id="upl-fill"></div>
+    </div>
+    <div class="vv-ulog__meta" id="upl-progress" role="status" hidden></div>
+    <div class="upl-url" id="upl-url" hidden></div>
+  </section>
+  </section><!-- /panel-upload -->
+
+  <section class="vv-panel" id="panel-viewer" role="tabpanel" aria-labelledby="tab-viewer" hidden>
+  <section class="vv-card vv-ulog" id="view-panel" aria-label="Viewer">
+    <div class="vv-row">
+      <h2 class="vv-ulog__title">Viewer</h2>
+      <button class="vv-btn" id="view-close" type="button">Close viewer</button>
+    </div>
+    <div class="vv-msg" id="view-msg" role="status" hidden></div>
+    <p class="vv-ulog__empty" id="view-empty" hidden>Nothing in the viewer.</p>
+    <ul class="vv-ulog__list" id="view-list"></ul>
+  </section>
+  <section class="vv-card vv-controls" id="view-preview" aria-label="Preview" hidden>
+    <h2 class="vv-ulog__title" id="view-preview-name"></h2>
+    <div class="vv-controls" id="view-preview-body"></div>
+  </section>
+  </section><!-- /panel-viewer -->
+
+  <footer class="vv-footer">
+    <span class="vv-conn" id="vv-conn" data-state="waiting">Waiting for status.json</span>
+    <span id="vv-updated"></span>
+  </footer>
+</main>
+
+<aside class="vv-drawer" id="vv-tasks-panel" role="dialog" aria-modal="false" aria-labelledby="vv-tasks-title">
+  <div class="vv-drawer__head">
+    <h2 class="vv-drawer__title" id="vv-tasks-title">Tasks</h2>
+    <span class="vv-drawer__sum" id="vv-tasks-summary">No tasks yet</span>
+    <button class="vv-btn vv-icon-btn" id="vv-tasks-close" type="button" aria-label="Close tasks">
+      <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 3l10 10M13 3L3 13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>
+    </button>
+  </div>
+  <div class="vv-drawer__body">
+    <p class="vv-tasks__empty" id="vv-tasks-empty">No tasks yet. Start an encode or decode to see its steps here.</p>
+    <ol class="vv-tasks" id="vv-tasks" aria-label="Tasks"></ol>
+  </div>
+</aside>
+<noscript>This dashboard needs JavaScript to show progress.</noscript>
+
+<script>
+(function () {
+  'use strict';
+
+  var POLL_MS = 1000;
+  var DEFAULT_STALL_S = 20;
+  var CONN_LOST_MS = 3500;
+  var STATE_LABEL = { pending: 'Pending', running: 'Running', done: 'Done', failed: 'Failed' };
+  var RUN_LABEL = { pending: 'Waiting', running: 'Running', done: 'Complete', failed: 'Failed' };
+
+  var params = new URLSearchParams(window.location.search);
+  var SRC = window.VV_STATUS_URL || params.get('src') || 'status.json';
+  var forced = params.get('theme');
+  if (forced === 'dark' || forced === 'light') document.documentElement.setAttribute('data-theme', forced);
+
+  function $(id) { return document.getElementById(id); }
+  var E = {
+    mode: $('vv-mode'), runState: $('vv-run-state'), elapsed: $('vv-elapsed'),
+    overallPct: $('vv-overall-pct'), overallDetail: $('vv-overall-detail'),
+    overallBar: $('vv-overall-bar'), overallFill: $('vv-overall-fill'),
+    stall: $('vv-stall'), stallText: $('vv-stall-text'),
+    result: $('vv-result'), resultTitle: $('vv-result-title'), resultText: $('vv-result-text'), resultDetail: $('vv-result-detail'),
+    tasks: $('vv-tasks'),
+    missing: $('vv-missing'), missingSummary: $('vv-missing-summary'), missingList: $('vv-missing-list'),
+    conn: $('vv-conn'), updated: $('vv-updated'),
+    step: $('vv-step'), tasksEmpty: $('vv-tasks-empty'), tasksSummary: $('vv-tasks-summary'),
+    tasksBadge: $('vv-tasks-badge'), tasksCount: $('vv-tasks-count')
+  };
+
+  // ---- state ---------------------------------------------------------------
+  var runId = null;
+  var taskEls = {};            // key -> element refs
+  var track = {};              // key -> { sig, since } for running tasks
+  var lastDoc = null;
+  var lastSeq = null, seqSince = Date.now();
+  var fetchedAt = 0;           // when lastDoc arrived (client clock)
+  var lastGoodAt = 0;
+  var inflight = false;
+
+  // ---- helpers -------------------------------------------------------------
+  function num(v) { return (typeof v === 'number' && isFinite(v)) ? v : 0; }
+  function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+  function pad2(n) { return n < 10 ? '0' + n : String(n); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+  function setAttr(node, name, value) { if (node.getAttribute(name) !== value) node.setAttribute(name, value); }
+  function fmtNum(n) {
+    n = num(n);
+    return Math.floor(n) === n ? n.toLocaleString() : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  }
+  function fmtPct(p) { return (p === 0 || p >= 100 ? String(Math.round(p)) : (Math.round(p * 10) / 10).toFixed(1)) + '%'; }
+  function fmtDur(s) {
+    s = Math.max(0, Math.floor(num(s)));
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+    return (h ? h + ':' + pad2(m) : String(m)) + ':' + pad2(x);
+  }
+  function humanize(name) { return String(name).replace(/_/g, ' '); }
+  function setBar(bar, fill, pct, state) {
+    fill.style.width = pct + '%';
+    setAttr(bar, 'aria-valuenow', String(Math.round(pct)));
+    setAttr(bar, 'data-state', state);
+  }
+  function toRanges(list) {
+    var a = list.filter(function (x) { return typeof x === 'number' && isFinite(x) && Math.floor(x) === x; })
+                .sort(function (x, y) { return x - y; });
+    var out = [], i = 0;
+    while (i < a.length) {
+      var s = a[i], e = s;
+      while (i + 1 < a.length && a[i + 1] <= e + 1) { i++; e = a[i]; }
+      out.push(s === e ? String(s) : s + '\u2013' + e);
+      i++;
+    }
+    return out;
+  }
+
+  // ---- task rows -----------------------------------------------------------
+  function buildTask(t) {
+    var root = el('li', 'vv-task');
+    root.setAttribute('data-key', String(t.key));
+    var head = el('div', 'vv-task__head');
+    var name = el('span', 'vv-task__name');
+    var state = el('span', 'vv-chip vv-task__state');
+    var pct = el('span', 'vv-task__pct');
+    head.append(name, state, pct);
+    var bar = el('div', 'vv-bar');
+    bar.setAttribute('role', 'progressbar');
+    bar.setAttribute('aria-valuemin', '0');
+    bar.setAttribute('aria-valuemax', '100');
+    var fill = el('div', 'vv-bar__fill');
+    bar.appendChild(fill);
+    var meta = el('div', 'vv-task__meta');
+    var progress = el('span', 'vv-task__progress');
+    var counters = el('span', 'vv-task__counters');
+    var time = el('span', 'vv-task__time');
+    meta.append(progress, counters, time);
+    var message = el('div', 'vv-task__message');
+    var stall = el('span', 'vv-chip vv-chip--warn vv-task__stall');
+    message.hidden = true;
+    stall.hidden = true;
+    head.insertBefore(stall, state);   // stall shows as a badge in the row header
+    root.append(head, bar, meta, message);
+    E.tasks.appendChild(root);
+    return { root: root, name: name, state: state, pct: pct, bar: bar, fill: fill, progress: progress,
+             counters: counters, time: time, message: message, stall: stall, countersSig: null };
+  }
+
+  function renderTask(te, t) {
+    var state = STATE_LABEL[t.state] ? t.state : 'pending';
+    var pct = state === 'done' ? 100 : clamp(num(t.percent), 0, 100);
+    setAttr(te.root, 'data-state', state);
+    setAttr(te.state, 'data-state', state);
+    setText(te.name, String(t.label || t.key));
+    setText(te.state, STATE_LABEL[state]);
+    setText(te.pct, fmtPct(pct));
+    setBar(te.bar, te.fill, pct, state);
+    setAttr(te.bar, 'aria-label', String(t.label || t.key));
+
+    var prog = '';
+    if (t.done !== null && t.done !== undefined) {
+      prog = fmtNum(t.done);
+      if (t.total !== null && t.total !== undefined) prog += ' / ' + fmtNum(t.total);
+      if (t.unit) prog += ' ' + String(t.unit);
+    }
+    setText(te.progress, prog);
+
+    var counters = (t.counters && typeof t.counters === 'object') ? t.counters : {};
+    var names = Object.keys(counters).sort();
+    var sig = names.map(function (n) { return n + '=' + counters[n]; }).join('|');
+    if (sig !== te.countersSig) {
+      te.countersSig = sig;
+      te.counters.textContent = '';
+      names.forEach(function (n) {
+        var chip = el('span', 'vv-counter');
+        chip.append(el('span', 'vv-counter__name', humanize(n)), el('span', 'vv-counter__value', fmtNum(counters[n])));
+        te.counters.appendChild(chip);
+      });
+    }
+
+    var msg = typeof t.message === 'string' ? t.message : '';
+    setText(te.message, msg);
+    te.message.hidden = !msg;
+  }
+
+  // ---- render --------------------------------------------------------------
+  function onDoc(doc) {
+    if (!doc || typeof doc !== 'object' || !Array.isArray(doc.tasks)) return false;
+    var now = Date.now();
+
+    if (doc.run_id !== runId) {          // new run: start clean
+      runId = doc.run_id;
+      E.tasks.textContent = '';
+      taskEls = {}; track = {}; lastSeq = null; seqSince = now;
+    }
+    if (doc.seq !== lastSeq) { lastSeq = doc.seq; seqSince = now; }
+    lastDoc = doc; fetchedAt = now; lastGoodAt = now;
+
+    var runState = RUN_LABEL[doc.state] ? doc.state : 'pending';
+    setText(E.mode, doc.mode === 'encode' ? 'Encoding' : doc.mode === 'decode' ? 'Decoding' : 'Working');
+    setText(E.runState, RUN_LABEL[runState]);
+    setAttr(E.runState, 'data-state', runState);
+
+    var finished = 0, runningN = 0;
+    doc.tasks.forEach(function (t) {
+      if (!t || typeof t.key !== 'string') return;
+      var te = taskEls[t.key] || (taskEls[t.key] = buildTask(t));
+      renderTask(te, t);
+      if (t.state === 'done') finished++;
+      if (t.state === 'running') {
+        runningN++;
+        var sig = JSON.stringify([t.percent, t.done, t.total, t.counters]);
+        var tr = track[t.key];
+        if (!tr || tr.sig !== sig) track[t.key] = { sig: sig, since: now };
+      } else {
+        delete track[t.key];
+      }
+    });
+
+    var overall = clamp(num(doc.overall_percent), 0, 100);
+    setText(E.overallPct, fmtPct(overall));
+    setText(E.overallDetail, finished + ' of ' + doc.tasks.length + ' steps complete');
+    setBar(E.overallBar, E.overallFill, overall, runState);
+    setText(E.step, stepName(doc, runState));
+    setText(E.tasksCount, String(runningN));
+    E.tasksBadge.hidden = runningN === 0;
+    setText(E.tasksSummary, runningN + ' running \u00b7 ' + finished + ' of ' + doc.tasks.length + ' done');
+    E.tasksEmpty.hidden = doc.tasks.length > 0;
+
+    renderMissing(doc.missing_chunks);
+    renderResult(doc.result);
+    tick();
+    return true;
+  }
+
+  function stepName(doc, runState) {
+    var run = [], failed = null, i, t;
+    for (i = 0; i < doc.tasks.length; i++) {
+      t = doc.tasks[i];
+      if (!t || typeof t.key !== 'string') continue;
+      if (t.state === 'running') run.push(String(t.label || t.key));
+      else if (t.state === 'failed' && !failed) failed = String(t.label || t.key);
+    }
+    if (run.length) return run[0] + (run.length > 1 ? ' (+' + (run.length - 1) + ' more)' : '');
+    if (failed) return 'Failed: ' + failed;
+    if (runState === 'done') return 'Complete';
+    return doc.tasks.length ? 'Waiting to start' : 'Idle';
+  }
+
+  function renderMissing(m) {
+    if (!m || typeof m !== 'object') { E.missing.hidden = true; return; }
+    E.missing.hidden = false;
+    var count = num(m.count);
+    var indices = Array.isArray(m.indices) ? m.indices : [];
+    setAttr(E.missing, 'data-state', count > 0 ? 'some' : 'none');
+    var summary = count > 0
+      ? fmtNum(count) + (m.total ? ' of ' + fmtNum(m.total) : '') + ' missing'
+      : 'None missing' + (m.total ? ' (' + fmtNum(m.total) + ' chunks)' : '');
+    setText(E.missingSummary, summary);
+    E.missingList.textContent = '';
+    toRanges(indices).forEach(function (r) { E.missingList.appendChild(el('span', 'vv-missing__item', r)); });
+    if (m.truncated) E.missingList.appendChild(el('span', 'vv-missing__more', '\u2026 and more not listed'));
+  }
+
+  function renderResult(r) {
+    if (!r || typeof r !== 'object') { E.result.hidden = true; return; }
+    E.result.hidden = false;
+    var ok = r.ok === true;
+    setAttr(E.result, 'data-state', ok ? 'ok' : 'failed');
+    setText(E.resultTitle, ok ? 'Completed' : 'Failed');
+    setText(E.resultText, typeof r.message === 'string' ? r.message : '');
+    var bits = [];
+    if (r.verified === true) bits.push('SHA-256 verified');
+    else if (r.verified === false) bits.push('SHA-256 not verified');
+    if (typeof r.output_name === 'string' && r.output_name) bits.push(r.output_name);
+    setText(E.resultDetail, bits.join(' \u00b7 '));
+    E.resultDetail.hidden = bits.length === 0;
+  }
+
+  // ---- once-per-tick: elapsed, stall, connection ---------------------------
+  function tick() {
+    var now = Date.now();
+    var connLost = lastGoodAt > 0 && (now - lastGoodAt) > CONN_LOST_MS;
+
+    if (!lastDoc) {
+      setAttr(E.conn, 'data-state', 'waiting');
+      setText(E.conn, window.VV_HOST ? 'Idle - no job yet' : 'Waiting for ' + SRC);
+      return;
+    }
+    setAttr(E.conn, 'data-state', connLost ? 'error' : 'ok');
+    setText(E.conn, connLost ? 'Cannot read ' + (window.VV_HOST ? 'status' : SRC) + ' - retrying' : 'Live');
+    if (lastDoc.updated_at) setText(E.updated, 'Last update ' + new Date(num(lastDoc.updated_at) * 1000).toLocaleTimeString());
+
+    var running = lastDoc.state === 'running';
+    var drift = running ? (now - fetchedAt) / 1000 : 0;
+    setText(E.elapsed, fmtDur(num(lastDoc.elapsed_seconds) + drift));
+
+    var stallMs = (num(lastDoc.stall_seconds) || DEFAULT_STALL_S) * 1000;
+    var stalled = [];
+    lastDoc.tasks.forEach(function (t) {
+      var te = taskEls[t.key];
+      if (!te) return;
+      var isRunning = t.state === 'running';
+      var secs = num(t.elapsed_seconds) + (isRunning ? drift : 0);
+      setText(te.time, t.state === 'pending' ? '' : fmtDur(secs));
+      var tr = track[t.key];
+      var isStalled = running && isRunning && !connLost && tr && (now - tr.since) >= stallMs;
+      if (isStalled) {
+        var s = Math.floor((now - tr.since) / 1000);
+        stalled.push({ label: String(t.label || t.key), secs: s });
+        setAttr(te.root, 'data-stalled', '');
+        setText(te.stall, 'No change for ' + s + 's');
+        te.stall.hidden = false;
+      } else {
+        te.root.removeAttribute('data-stalled');
+        te.stall.hidden = true;
+      }
+    });
+
+    var text = '';
+    if (stalled.length) {
+      text = stalled.map(function (s) { return s.label + ' has not moved for ' + s.secs + 's'; }).join('; ') +
+             '. This can be a long single step, or the process may be stuck.';
+    } else if (running && !connLost && (now - seqSince) >= stallMs) {
+      text = 'status.json has not been updated for ' + Math.floor((now - seqSince) / 1000) + 's.';
+    }
+    E.stall.hidden = !text;
+    if (text) setText(E.stallText, text);
+  }
+
+  // ---- polling -------------------------------------------------------------
+  function poll() {
+    if (window.VV_HOST || inflight) return;   // host mode: the control script pushes data
+    inflight = true;
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 4000) : null;
+    var url = SRC + (SRC.indexOf('?') >= 0 ? '&' : '?') + '_=' + Date.now();
+    fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+      .then(function (txt) { onDoc(JSON.parse(txt)); })
+      .catch(function () { /* keep last good data; tick() shows the connection state */ })
+      .then(function () {
+        if (timer) clearTimeout(timer);
+        inflight = false;
+        tick();
+      });
+  }
+
+  window.VVDashboard = Object.freeze({
+    version: 1,
+    render: function (doc) { return onDoc(doc); }
+  });
+
+  poll();
+  setInterval(poll, POLL_MS);
+  setInterval(tick, 500);
+})();
+</script>
+<script>
+(function () {
+  'use strict';
+  var btn = document.getElementById('vv-tasks-btn'), panel = document.getElementById('vv-tasks-panel'),
+      closeBtn = document.getElementById('vv-tasks-close');
+  function isOpen() { return panel.classList.contains('is-open'); }
+  function setOpen(open) {
+    panel.classList.toggle('is-open', open);
+    btn.setAttribute('aria-expanded', String(open));
+    if (open) closeBtn.focus(); else if (panel.contains(document.activeElement)) btn.focus();
+  }
+  btn.addEventListener('click', function () { setOpen(!isOpen()); });
+  closeBtn.addEventListener('click', function () { setOpen(false); });
+  document.addEventListener('keydown', function (e) {
+    if ((e.key === 'Escape' || e.key === 'Esc') && isOpen()) { e.preventDefault(); setOpen(false); }
+  });
+  // The Output card has encode-only and decode-only parts. They follow the existing
+  // vv-pane-encode / vv-pane-decode hidden state, so setMode() needs no change.
+  [['vv-pane-encode', 'ed-out-encode'], ['vv-pane-decode', 'ed-out-decode']].forEach(function (p) {
+    var from = document.getElementById(p[0]), to = document.getElementById(p[1]);
+    function sync() { to.hidden = from.hidden; }
+    sync();
+    new MutationObserver(sync).observe(from, { attributes: true, attributeFilter: ['hidden'] });
+  });
+})();
+</script>
+<script>
+(function () {
+  'use strict';
+  var inputs = [], mode = 'encode', busy = false, hasLoc = false, inflight = false;
+  var watchId = 0;             // changes whenever a new job replaces the one being watched
+  var decodeSource = '', decodeOldRun = null, lastRunId = null;   // the decode being followed
+  var largeSource = null, largeMB = 0, saveFolder = '';           // a source too big for the viewer
+  function $(id) { return document.getElementById(id); }
+  function api() { return window.pywebview && window.pywebview.api; }
+  var E = {
+    controls: $('vv-controls'), session: $('vv-session'), loc: $('vv-loc'), msg: $('vv-msg'),
+    pass: $('vv-pass'), start: $('vv-start'), list: $('vv-inputs'), video: $('vv-video'),
+    outputs: $('vv-outputs'), outDir: $('vv-out-dir'), outFiles: $('vv-out-files'), outWarn: $('vv-out-warn'),
+    created: $('vv-created'), confirm: $('vv-confirm'), delList: $('vv-del-list'),
+    delText: $('vv-del-text'), delReport: $('vv-del-report')
+  };
+
+  function say(text, kind) {
+    E.msg.hidden = !text; E.msg.textContent = text || '';
+    if (kind) E.msg.setAttribute('data-kind', kind);
+  }
+  function fill(ul, items) {
+    ul.textContent = '';
+    items.forEach(function (t) { var li = document.createElement('li'); li.textContent = t; ul.appendChild(li); });
+  }
+  function call(name) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return api()[name].apply(null, args).catch(function () { return { ok: false, error: 'Lost contact with the app.' }; });
+  }
+
+  function setMode(m) {
+    mode = m;
+    $('vv-tab-encode').setAttribute('aria-selected', String(m === 'encode'));
+    $('vv-tab-decode').setAttribute('aria-selected', String(m === 'decode'));
+    $('vv-pane-encode').hidden = m !== 'encode';
+    $('vv-pane-decode').hidden = m !== 'decode';
+    E.start.textContent = m === 'encode' ? 'Start encode' : 'Start decode';
+    say('');
+    refreshDest();
+  }
+  function destination() { return document.querySelector('input[name="vv-dest"]:checked').value; }
+  function refreshDest() {
+    var enc = mode === 'encode', d = destination();
+    $('vv-loc-row').hidden = enc && d === 'upload';
+    $('vv-dest-warn').hidden = d !== 'upload';
+    $('vv-dest-yt').hidden = d === 'save';
+    $('vv-dest-public-row').hidden = $('vv-dest-privacy').value !== 'public';
+    applyBusy();
+  }
+  function showUpload(text, kind, url) {
+    var box = $('vv-dest-status');
+    box.hidden = !text; box.textContent = text || '';
+    if (kind) box.setAttribute('data-kind', kind); else box.removeAttribute('data-kind');
+    $('vv-dest-url').textContent = url || '';
+    $('vv-dest-url').hidden = !url;
+  }
+  function refreshLists() {
+    if (window.loadUploadLog) window.loadUploadLog();
+    if (window.loadUploadable) window.loadUploadable();
+    if (window.loadLogPicker) window.loadLogPicker();
+  }
+  // Follow one encode-then-upload job until it ends.
+  function watchUpload(id) {
+    // get_state first: if it says "not busy", the status read after it is final.
+    call('get_state').then(function (s) {
+      return call('get_upload_status').then(function (u) {
+        if (id !== watchId) return;
+        if (u.ok && u.state === 'done') {
+          showUpload('Encode finished and uploaded to YouTube.' + (u.warning ? ' Warning: ' + u.warning : ''),
+                     u.warning ? 'warn' : 'ok', u.url);
+          refreshLists();
+          return;
+        }
+        if (u.ok && u.state === 'failed') {
+          showUpload('Upload failed: ' + (u.error || 'unknown error'), 'error', u.url);
+          refreshLists();
+          return;
+        }
+        if (u.ok && u.state === 'uploading') {
+          var pct = u.total_bytes > 0 ? Math.floor(u.bytes_sent * 100 / u.total_bytes) : 0;
+          showUpload('Encode finished. Uploading to YouTube: ' + pct + '%');
+        } else if (u.ok && s.ok && !s.busy) {
+          showUpload('The encode did not finish, so nothing was uploaded.', 'error');
+          return;
+        } else {
+          showUpload('Encoding. The upload starts when it finishes.');
+        }
+        setTimeout(function () { watchUpload(id); }, 1000);
+      });
+    });
+  }
+  function renderInputs() { fill(E.list, inputs); }
+  function isLarge() { return largeSource !== null && E.video.value.trim() === largeSource; }
+  function refreshSave() {
+    var large = isLarge();
+    $('vv-save-note').hidden = !large;
+    $('vv-save-row').hidden = !large;
+    $('vv-save-note').textContent = large ? 'This vault restores to ' + largeMB + ' MB. The in-app viewer ' +
+      'only takes restores under 400 MB, so choose a save folder, enter the passphrase and decode again.' : '';
+    $('vv-save-path').textContent = saveFolder || 'No folder chosen.';
+  }
+  // The app reports the restored total in the result of a decode that had no save folder.
+  function checkLarge(s) {
+    if (!decodeSource || !s || s.mode !== 'decode' || s.run_id === decodeOldRun) return;
+    if (s.state !== 'done' && s.state !== 'failed') return;
+    var m = /restored data is (\d+) MB, too large/i.exec((s.result && s.result.message) || '');
+    if (m) { largeSource = decodeSource; largeMB = Number(m[1]); saveFolder = ''; }
+    decodeSource = '';
+  }
+  function applyBusy() {
+    var all = E.controls.querySelectorAll('button, input, select');
+    for (var i = 0; i < all.length; i++) all[i].disabled = busy;
+    var enc = mode === 'encode', d = destination();
+    var needsLoc = !(enc && d === 'upload');
+    var needsPublicOk = enc && d !== 'save' && $('vv-dest-privacy').value === 'public' &&
+                        !$('vv-dest-public-ok').checked;
+    var needsSave = !enc && isLarge() && !saveFolder;
+    E.start.disabled = busy || (needsLoc && !hasLoc) || needsPublicOk || needsSave;
+    refreshSave();
+    ['vv-save', 'vv-save-exit', 'vv-del'].forEach(function (id) { $(id).disabled = busy; });
+    // option B stays unavailable
+    var optB = $('vv-mode-sel').querySelector('option[value="B"]'); if (optB) optB.disabled = true;
+  }
+
+  function onState(r) {
+    if (!r || !r.ok) return;
+    busy = !!r.busy; hasLoc = !!r.location;
+    E.loc.textContent = r.location || 'No folder chosen. Results are saved inside it.';
+    if (r.snapshot && window.VVDashboard) window.VVDashboard.render(r.snapshot);
+    lastRunId = r.snapshot ? r.snapshot.run_id : null;
+    checkLarge(r.snapshot);
+    var o = r.outputs;
+    E.outputs.hidden = !(o && (o.dir || (o.warnings && o.warnings.length)));
+    if (o) {
+      E.outDir.textContent = o.dir ? 'Saved in: ' + o.dir : '';
+      fill(E.outFiles, o.files || []);
+      fill(E.outWarn, (o.warnings || []).map(function (w) { return 'Warning: ' + w; }));
+    }
+    var n = (r.created || []).length;
+    E.session.hidden = false;
+    E.created.textContent = n ? n + ' folder(s) created this session' : 'Nothing created yet';
+    fill(E.delList, r.created || []);
+    applyBusy();
+  }
+  function pollState() {
+    if (inflight || !api()) return;
+    inflight = true;
+    call('get_state').then(onState).then(function () { inflight = false; }, function () { inflight = false; });
+  }
+
+  function wire() {
+    $('vv-pick-loc').onclick = function () {
+      call('choose_location').then(function (r) { if (r.ok) say('', ''); else if (!r.cancelled) say(r.error, 'error'); pollState(); });
+    };
+    function addPaths(r) {
+      if (!r.ok) { if (!r.cancelled) say(r.error, 'error'); return; }
+      r.paths.forEach(function (p) { if (inputs.indexOf(p) < 0) inputs.push(p); });
+      renderInputs();
+    }
+    $('vv-add-files').onclick = function () { call('choose_input_files').then(addPaths); };
+    $('vv-add-folder').onclick = function () { call('choose_input_folder').then(addPaths); };
+    $('vv-clear').onclick = function () { inputs = []; renderInputs(); };
+    $('vv-pick-video').onclick = function () {
+      call('choose_video').then(function (r) { if (r.ok) E.video.value = r.path; });
+    };
+    $('vv-tab-encode').onclick = function () { setMode('encode'); };
+    $('vv-tab-decode').onclick = function () { setMode('decode'); };
+
+    Array.prototype.forEach.call(document.querySelectorAll('input[name="vv-dest"]'), function (radio) {
+      radio.onchange = refreshDest;
+    });
+    $('vv-dest-privacy').onchange = function () {
+      $('vv-dest-public-ok').checked = false;       // always re-confirm Public
+      refreshDest();
+    };
+    $('vv-dest-public-ok').onchange = refreshDest;
+    E.video.oninput = applyBusy;
+    $('vv-pick-save').onclick = function () {
+      call('choose_input_folder').then(function (r) {
+        if (r.ok) saveFolder = r.paths[0]; else if (!r.cancelled) say(r.error, 'error');
+        applyBusy();
+      });
+    };
+
+    E.start.onclick = function () {
+      say('');
+      var pw = E.pass.value;
+      var dest = mode === 'encode' ? destination() : 'save';
+      var p = mode === 'encode'
+        ? call('start_encode', inputs, pw, $('vv-mode-sel').value, $('vv-compress').checked,
+               dest, $('vv-dest-privacy').value, $('vv-dest-account').value)
+        : call('start_decode', E.video.value, pw, isLarge() ? saveFolder : null);
+      if (mode === 'decode') { decodeSource = E.video.value.trim(); decodeOldRun = lastRunId; }
+      pw = null;
+      p.then(function (r) {
+        if (r.ok) {
+          E.pass.value = ''; say('Started.', 'ok');
+          watchId++; showUpload('');
+          if (dest !== 'save') watchUpload(watchId);
+        } else { decodeSource = ''; say(r.error, 'error'); }
+        pollState();
+      });
+    };
+
+    $('vv-save').onclick = function () {
+      call('save').then(function (r) { r.ok ? say('Kept ' + r.kept.length + ' folder(s). Nothing was deleted.', 'ok') : say(r.error, 'error'); });
+    };
+    $('vv-save-exit').onclick = function () { call('save_and_exit').then(function (r) { if (!r.ok) say(r.error, 'error'); }); };
+    $('vv-del').onclick = function () { E.confirm.hidden = false; E.delText.value = ''; fill(E.delReport, []); E.delText.focus(); };
+    $('vv-del-cancel').onclick = function () { E.confirm.hidden = true; };
+    $('vv-del-go').onclick = function () {
+      call('delete_and_exit', E.delText.value).then(function (r) {
+        if (r.report) fill(E.delReport, r.report.map(function (i) { return i.result + ' - ' + i.path; }));
+        if (!r.ok) say(r.error, 'error');
+      });
+    };
+  }
+
+  function init() {
+    if (window.VV_HOST) return;
+    window.VV_HOST = true;
+    E.controls.hidden = false;
+    setMode('encode'); wire(); pollState();
+    setInterval(pollState, 800);
+  }
+  if (api() && api().get_state) init(); else window.addEventListener('pywebviewready', init);
+})();
+</script>
+<script>
+(function () {
+  'use strict';
+  var started = false, working = false;
+  var allEntries = [];          // everything list_upload_log() returned, unfiltered
+  var filterTimer = null;
+  var DEBOUNCE_MS = 150;
+
+  function $(id) { return document.getElementById(id); }
+  function api() { return window.pywebview && window.pywebview.api; }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function showError(text) {
+    var box = $('upload-log-error');
+    box.textContent = text || '';
+    box.hidden = !text;
+  }
+  function callApi(name) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    var a = api();
+    if (!a || typeof a[name] !== 'function') {
+      return Promise.resolve({ ok: false, error: 'The app does not support "' + name + '" yet.' });
+    }
+    return a[name].apply(null, args).catch(function () {
+      return { ok: false, error: 'Lost contact with the app.' };
+    });
+  }
+  function fmtSize(b) {
+    if (typeof b !== 'number' || !isFinite(b) || b < 0) return 'size not recorded';
+    return (b / 1048576).toFixed(2) + ' MB';
+  }
+  function fmtDate(d) {
+    if (d === null || d === undefined || d === '') return 'date unknown';
+    var dt = typeof d === 'number' ? new Date(d * 1000) : new Date(d);
+    return isNaN(dt.getTime()) ? String(d) : dt.toLocaleString();
+  }
+
+  // ---- entry helpers (tolerate missing / odd fields) -----------------------
+  function toTime(d) {
+    if (d === null || d === undefined || d === '') return null;
+    var t = typeof d === 'number' ? d * 1000 : new Date(d).getTime();
+    return isFinite(t) ? t : null;
+  }
+  function sizeOf(e) {
+    var b = e.file_size_bytes;
+    return (typeof b === 'number' && isFinite(b) && b >= 0) ? b : null;
+  }
+  function hasText(v) { return typeof v === 'string' && v !== ''; }
+  function isUploaded(e) { return hasText(e.video_id) || hasText(e.youtube_url); }
+  function haystack(e) {
+    return [e.title, e.youtube_url, e.video_id, e.local_file_name, e.file_id].map(function (v) {
+      return (v === null || v === undefined) ? '' : String(v);
+    }).join('\n').toLowerCase();
+  }
+
+  // ---- filters -------------------------------------------------------------
+  function dayBound(v, endOfDay) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v || '');
+    if (!m) return null;
+    var y = +m[1], mo = +m[2] - 1, d = +m[3];
+    return endOfDay ? new Date(y, mo, d + 1).getTime() - 1 : new Date(y, mo, d).getTime();
+  }
+  function bytesOf(v, unit) {
+    if (String(v).trim() === '') return null;
+    var n = parseFloat(v);
+    return (isFinite(n) && n >= 0) ? n * unit : null;
+  }
+  function readFilters() {
+    var unit = $('ulog-unit').value === 'GB' ? 1073741824 : 1048576;
+    return {
+      q: $('ulog-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean),
+      status: $('ulog-status').value,
+      from: dayBound($('ulog-from').value, false),
+      to: dayBound($('ulog-to').value, true),
+      min: bytesOf($('ulog-min').value, unit),
+      max: bytesOf($('ulog-max').value, unit),
+      sort: $('ulog-sort').value
+    };
+  }
+  function filtersAreDefault() {
+    return $('ulog-search').value.trim() === '' && $('ulog-status').value === 'all' &&
+           $('ulog-from').value === '' && $('ulog-to').value === '' &&
+           $('ulog-min').value.trim() === '' && $('ulog-max').value.trim() === '' &&
+           $('ulog-unit').value === 'MB' && $('ulog-sort').value === 'newest';
+  }
+  function clearFilters() {
+    $('ulog-search').value = '';
+    $('ulog-status').value = 'all';
+    $('ulog-from').value = '';
+    $('ulog-to').value = '';
+    $('ulog-min').value = '';
+    $('ulog-max').value = '';
+    $('ulog-unit').value = 'MB';
+    $('ulog-sort').value = 'newest';
+    if (filterTimer) { clearTimeout(filterTimer); filterTimer = null; }
+    applyFilters();
+    $('ulog-search').focus();
+  }
+
+  // numbers: nulls (missing values) always sort last, in either direction
+  function cmpNum(a, b, desc) {
+    if (a === null && b === null) return 0;
+    if (a === null) return 1;
+    if (b === null) return -1;
+    return desc ? b - a : a - b;
+  }
+  function cmpTitle(a, b) {
+    var x = String(a.e.title || '').trim(), y = String(b.e.title || '').trim();
+    if (!x && !y) return 0;
+    if (!x) return 1;
+    if (!y) return -1;
+    return x.localeCompare(y, undefined, { sensitivity: 'base' });
+  }
+
+  function applyFilters() {
+    var f = readFilters();
+    var items = [];
+    allEntries.forEach(function (e, i) {
+      var up = isUploaded(e), t = toTime(e.date), s = sizeOf(e);
+      if (f.status === 'uploaded' && !up) return;
+      if (f.status === 'not' && up) return;
+      if (f.from !== null && (t === null || t < f.from)) return;
+      if (f.to !== null && (t === null || t > f.to)) return;
+      if (f.min !== null && (s === null || s < f.min)) return;
+      if (f.max !== null && (s === null || s > f.max)) return;
+      if (f.q.length) {
+        var h = haystack(e);
+        for (var k = 0; k < f.q.length; k++) { if (h.indexOf(f.q[k]) < 0) return; }
+      }
+      items.push({ e: e, i: i, t: t, s: s });
+    });
+
+    items.sort(function (a, b) {
+      var r;
+      switch (f.sort) {
+        case 'oldest': r = cmpNum(a.t, b.t, false); break;
+        case 'title': r = cmpTitle(a, b); break;
+        case 'largest': r = cmpNum(a.s, b.s, true); break;
+        case 'smallest': r = cmpNum(a.s, b.s, false); break;
+        default: r = cmpNum(a.t, b.t, true);       // newest first
+      }
+      return r || (a.i - b.i);
+    });
+
+    var list = $('upload-log-list');
+    list.textContent = '';
+    items.forEach(function (it, n) { list.appendChild(buildRow(it.e, n)); });
+
+    var total = allEntries.length;
+    $('upload-log-empty').hidden = total > 0;
+    $('ulog-nomatch').hidden = !(total > 0 && items.length === 0);
+    $('ulog-count').textContent = 'Showing ' + items.length + ' of ' + total + (total === 1 ? ' vault' : ' vaults');
+    $('ulog-clear').disabled = filtersAreDefault();
+  }
+  function scheduleFilter() {
+    if (filterTimer) clearTimeout(filterTimer);
+    filterTimer = setTimeout(function () { filterTimer = null; applyFilters(); }, DEBOUNCE_MS);
+  }
+
+  // ---- cards ---------------------------------------------------------------
+  function buildRow(e, idx) {
+    var id = String(e.entry_id);
+    var hasUrl = hasText(e.youtube_url);
+    var up = isUploaded(e);
+    var row = el('li', 'vv-ulog__row');
+    row.setAttribute('data-entry-id', id);
+    row.setAttribute('data-state', up ? 'uploaded' : 'pending');
+
+    // title + action area (Rename stays the first button in the head)
+    var head = el('div', 'vv-ulog__head');
+    head.appendChild(el('span', 'vv-ulog__name', e.title ? String(e.title) : '(untitled)'));
+    var renameBtn = el('button', 'vv-btn ulog-rename', 'Rename');
+    renameBtn.type = 'button';
+    renameBtn.addEventListener('click', function () { renameEntry(id); });
+    head.appendChild(renameBtn);
+    row.appendChild(head);
+
+    // metadata line: date, size, short file ID, local file name
+    var meta = el('div', 'vv-ulog__meta ulog-metaline');
+    meta.appendChild(el('span', '', fmtDate(e.date)));
+    meta.appendChild(el('span', '', fmtSize(e.file_size_bytes)));
+    if (hasText(e.file_id)) {
+      var idWrap = el('span', '', 'File ID ');
+      var idEl = el('span', 'ulog-id', e.file_id.slice(0, 8));
+      idEl.title = e.file_id;
+      idWrap.appendChild(idEl);
+      meta.appendChild(idWrap);
+    }
+    meta.appendChild(el('span', 'ulog-fname', e.local_file_name ? String(e.local_file_name) : 'no local file name'));
+    row.appendChild(meta);
+
+    // status chip + link text (selectable; there is no open-in-browser call)
+    var st = el('div', 'ulog-status');
+    var chip = el('span', 'vv-chip ulog-chip', up ? 'Uploaded' : 'Not uploaded');
+    chip.setAttribute('data-state', up ? 'done' : 'pending');
+    st.appendChild(chip);
+    var urlText, urlState;
+    if (hasUrl) { urlText = e.youtube_url; urlState = 'set'; }
+    else if (up) { urlText = 'Video ID ' + String(e.video_id); urlState = 'set'; }
+    else { urlText = 'No YouTube link yet'; urlState = 'none'; }
+    var url = el('div', 'vv-ulog__url', urlText);
+    url.setAttribute('data-state', urlState);
+    if (urlState === 'set') url.title = 'Select to copy';
+    st.appendChild(url);
+    row.appendChild(st);
+
+    if (!hasUrl) {
+      var inputId = 'upload-log-link-' + idx;
+      var line = el('div', 'vv-row ulog-linkrow');
+      var input = el('input', 'vv-input');
+      input.id = inputId;
+      input.type = 'text';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.placeholder = 'Paste the YouTube link after you upload';
+      input.setAttribute('aria-label', 'YouTube link for ' + (e.title ? String(e.title) : 'this entry'));
+      input.style.flex = '1 1 16rem';
+      var linkBtn = el('button', 'vv-btn', 'Save link');
+      linkBtn.type = 'button';
+      linkBtn.addEventListener('click', function () { linkEntry(id, inputId); });
+      line.append(input, linkBtn);
+      row.appendChild(line);
+    }
+    return row;
+  }
+
+  function renderUploadLog(entries) {
+    allEntries = (Array.isArray(entries) ? entries : []).filter(function (e) {
+      return e && typeof e === 'object';
+    });
+    applyFilters();
+  }
+
+  function loadUploadLog() {
+    return callApi('list_upload_log').then(function (r) {
+      if (Array.isArray(r)) { showError(''); renderUploadLog(r); return; }
+      if (r && r.ok && Array.isArray(r.entries)) { showError(''); renderUploadLog(r.entries); return; }
+      showError((r && r.error) || 'Could not load the upload log.');
+    });
+  }
+
+  function findRow(entryId) {
+    var rows = $('upload-log-list').children;
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute('data-entry-id') === String(entryId)) return rows[i];
+    }
+    return null;
+  }
+
+  function renameEntry(entryId) {
+    var row = findRow(entryId);
+    if (!row || row.querySelector('.vv-ulog__editor')) return;
+    var head = row.querySelector('.vv-ulog__head');
+    var nameEl = head.querySelector('.vv-ulog__name');
+    var oldBtn = head.querySelector('button');
+    var editor = el('div', 'vv-row vv-ulog__editor');
+    var input = el('input', 'vv-input');
+    input.type = 'text';
+    input.value = nameEl.textContent;
+    input.autocomplete = 'off';
+    input.setAttribute('aria-label', 'New title');
+    input.style.flex = '1 1 16rem';
+    var ok = el('button', 'vv-btn vv-btn--primary', 'Save');
+    ok.type = 'button';
+    var cancel = el('button', 'vv-btn', 'Cancel');
+    cancel.type = 'button';
+    editor.append(input, ok, cancel);
+
+    nameEl.hidden = true;
+    oldBtn.hidden = true;
+    head.appendChild(editor);
+    input.focus();
+    input.select();
+
+    function close() { editor.remove(); nameEl.hidden = false; oldBtn.hidden = false; }
+    function save() {
+      var t = input.value.trim();
+      if (!t) { showError('The title cannot be empty.'); return; }
+      if (working) return;
+      working = true;
+      callApi('rename_upload', entryId, t).then(function (r) {
+        working = false;
+        if (r && r.ok) { showError(''); } else { showError((r && r.error) || 'Could not rename.'); }
+        if (r && r.ok) { loadUploadLog(); } else { close(); }
+      });
+    }
+    ok.addEventListener('click', save);
+    cancel.addEventListener('click', close);
+    input.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') save();
+      else if (ev.key === 'Escape') close();
+    });
+  }
+
+  function linkEntry(entryId, inputId) {
+    var input = $(inputId);
+    if (!input || working) return;
+    var value = input.value.trim();
+    if (!value) { showError('Paste a YouTube link first.'); return; }
+    working = true;
+    callApi('record_manual_link', entryId, value).then(function (r) {
+      working = false;
+      if (r && r.ok) { showError(''); loadUploadLog(); }
+      else { showError((r && r.error) || 'Could not save the link.'); }
+    });
+  }
+
+  function bindFilters() {
+    ['ulog-search', 'ulog-min', 'ulog-max'].forEach(function (id) {
+      $(id).addEventListener('input', scheduleFilter);
+    });
+    ['ulog-status', 'ulog-from', 'ulog-to', 'ulog-unit', 'ulog-sort'].forEach(function (id) {
+      $(id).addEventListener('change', applyFilters);
+    });
+    $('ulog-clear').addEventListener('click', clearFilters);
+    $('ulog-nomatch-clear').addEventListener('click', clearFilters);
+  }
+
+  function start() {
+    if (started) return;
+    started = true;
+    bindFilters();
+    $('upload-log-panel').hidden = false;
+    applyFilters();
+    loadUploadLog();
+  }
+
+  window.loadUploadLog = loadUploadLog;
+  window.renderUploadLog = renderUploadLog;
+  window.renameEntry = renameEntry;
+  window.linkEntry = linkEntry;
+
+  if (api()) start(); else window.addEventListener('pywebviewready', start);
+})();
+</script>
+<script>
+(function () {
+  'use strict';
+  var entries = [], running = false, timer = null, started = false;
+
+  function $(id) { return document.getElementById(id); }
+  function api() { return window.pywebview && window.pywebview.api; }
+  function callApi(name) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    var a = api();
+    if (!a || typeof a[name] !== 'function') {
+      return Promise.resolve({ ok: false, error: 'The app does not support "' + name + '" yet.' });
+    }
+    return a[name].apply(null, args).catch(function () {
+      return { ok: false, error: 'Lost contact with the app.' };
+    });
+  }
+  function showMsg(text) {
+    var box = $('upl-msg');
+    box.textContent = text || '';
+    box.hidden = !text;
+  }
+  function selected() {
+    var id = $('upl-entry').value;
+    for (var i = 0; i < entries.length; i++) {
+      if (String(entries[i].entry_id) === id) return entries[i];
+    }
+    return null;
+  }
+  // Display only: start_upload builds the real title.
+  function ytTitle() {
+    var e = selected();
+    if (!e) return '';
+    var id = (typeof e.file_id === 'string' && e.file_id) ? e.file_id.slice(0, 8) : '(file ID)';
+    var suffix = ' \u00b7 ' + id;
+    var t = $('upl-title').value.trim();
+    return t.slice(0, 100 - suffix.length).replace(/\s+$/, '') + suffix;
+  }
+  function refreshForm() {
+    var title = $('upl-title').value;
+    $('upl-count').textContent = (100 - title.length) + ' characters remaining';
+    $('upl-yt-title').textContent = ytTitle();
+    var pub = $('upl-privacy').value === 'public';
+    $('upl-public-row').hidden = !pub;
+    var ok = !running && selected() !== null && title.trim() !== '' &&
+             $('upl-account').value.trim() !== '' && (!pub || $('upl-public-ok').checked);
+    $('upl-go').disabled = !ok;
+  }
+  function useSelectedTitle() {
+    var e = selected();
+    $('upl-title').value = e && e.title ? String(e.title).slice(0, 100) : '';
+    refreshForm();
+  }
+  function fillEntries(list) {
+    var sel = $('upl-entry'), prev = sel.value;
+    entries = list;
+    sel.textContent = '';
+    if (!list.length) {
+      var none = document.createElement('option');
+      none.value = '';
+      none.textContent = 'No vaults waiting to upload';
+      sel.appendChild(none);
+      sel.disabled = true;
+      useSelectedTitle();
+      return;
+    }
+    sel.disabled = false;
+    list.forEach(function (e) {
+      var o = document.createElement('option');
+      o.value = String(e.entry_id);
+      o.textContent = (e.title ? String(e.title) : '(untitled)') +
+        (e.local_file_name ? ' \u2014 ' + String(e.local_file_name) : '');
+      sel.appendChild(o);
+    });
+    var keep = false;
+    for (var i = 0; i < list.length; i++) { if (String(list[i].entry_id) === prev) keep = true; }
+    if (keep) { sel.value = prev; refreshForm(); }   // keep what the user typed
+    else { sel.value = String(list[0].entry_id); useSelectedTitle(); }
+  }
+  function loadUploadable() {
+    return callApi('list_uploadable').then(function (r) {
+      if (r && r.ok && Array.isArray(r.entries)) { fillEntries(r.entries); return; }
+      showMsg((r && r.error) || 'Could not load the vaults.');
+    });
+  }
+
+  function setProgress(sent, total) {
+    var pct = total > 0 ? Math.min(100, Math.floor(sent * 100 / total)) : 0;
+    $('upl-bar').hidden = false;
+    $('upl-bar').setAttribute('aria-valuenow', String(pct));
+    $('upl-fill').style.width = pct + '%';
+    var p = $('upl-progress');
+    p.hidden = false;
+    p.textContent = sent.toLocaleString() + ' / ' + total.toLocaleString() + ' bytes (' + pct + '%)';
+  }
+  function stop() {
+    running = false;
+    if (timer) { clearTimeout(timer); timer = null; }
+    refreshForm();
+  }
+  function poll() {
+    timer = null;
+    callApi('get_upload_status').then(function (r) {
+      if (!r || !r.ok) { showMsg((r && r.error) || 'Could not read the upload status.'); schedule(); return; }
+      var sent = typeof r.bytes_sent === 'number' ? r.bytes_sent : 0;
+      var total = typeof r.total_bytes === 'number' ? r.total_bytes : 0;
+      if (r.state === 'uploading') { showMsg(''); setProgress(sent, total); schedule(); return; }
+      if (r.state === 'done') {
+        setProgress(total, total);
+        $('upl-url').textContent = r.url ? String(r.url) : '';
+        $('upl-url').hidden = !r.url;
+        showMsg('');
+        stop();
+        if (typeof window.loadUploadLog === 'function') window.loadUploadLog();
+        loadUploadable();
+        return;
+      }
+      if (r.state === 'failed') {
+        showMsg(r.error ? String(r.error) : 'The upload failed.');
+        if (r.url) { $('upl-url').textContent = String(r.url); $('upl-url').hidden = false; }
+        stop();
+        return;
+      }
+      showMsg('The upload is not running.');   // idle
+      stop();
+    });
+  }
+  function schedule() { if (running && !timer) timer = setTimeout(poll, 1000); }
+
+  function go() {
+    if (running) return;
+    var e = selected();
+    if (!e) return;
+    running = true;
+    refreshForm();
+    showMsg('');
+    $('upl-url').hidden = true; $('upl-url').textContent = '';
+    $('upl-progress').hidden = true; $('upl-bar').hidden = true;
+    callApi('start_upload', String(e.entry_id), $('upl-title').value, $('upl-privacy').value,
+            $('upl-account').value).then(function (r) {
+      if (!r || !r.ok) { showMsg((r && r.error) || 'Could not start the upload.'); stop(); return; }
+      setProgress(0, 0);
+      schedule();
+    });
+  }
+
+  function start() {
+    if (started) return;
+    started = true;
+    $('upl-entry').addEventListener('change', useSelectedTitle);
+    $('upl-title').addEventListener('input', refreshForm);
+    $('upl-account').addEventListener('input', refreshForm);
+    $('upl-public-ok').addEventListener('change', refreshForm);
+    $('upl-privacy').addEventListener('change', function () {
+      $('upl-public-ok').checked = false;           // always re-confirm Public
+      refreshForm();
+    });
+    $('upl-go').addEventListener('click', go);
+    refreshForm();
+    loadUploadable();
+    callApi('get_upload_status').then(function (r) {   // pick up an upload already running
+      if (r && r.ok && r.state === 'uploading') { running = true; refreshForm(); setProgress(r.bytes_sent || 0, r.total_bytes || 0); schedule(); }
+    });
+  }
+
+  window.loadUploadable = function () { if (!running) return loadUploadable(); };
+  refreshForm();
+  if (api()) start(); else window.addEventListener('pywebviewready', start);
+})();
+</script>
+<script>
+// Upload tab presentation only: segmented privacy control (drives the hidden
+// #upl-privacy select), counter colour, progress-bar state. No app calls.
+(function () {
+  'use strict';
+  function $(id) { return document.getElementById(id); }
+
+  var sel = $('upl-privacy'), seg = $('upl-seg');
+  if (sel && seg) {
+    var btns = Array.prototype.slice.call(seg.querySelectorAll('[role="radio"]'));
+    var sync = function () {
+      btns.forEach(function (b) {
+        var on = b.getAttribute('data-value') === sel.value;
+        b.setAttribute('aria-checked', String(on));
+        b.tabIndex = on ? 0 : -1;
+      });
+    };
+    var choose = function (v) {
+      if (sel.value !== v) {
+        sel.value = v;
+        sel.dispatchEvent(new Event('change'));   // runs the existing handler
+      }
+      sync();
+    };
+    btns.forEach(function (b, i) {
+      b.addEventListener('click', function () { choose(b.getAttribute('data-value')); });
+      b.addEventListener('keydown', function (ev) {
+        var d = 0;
+        if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') d = 1;
+        else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') d = -1;
+        if (!d) return;
+        ev.preventDefault();
+        var next = btns[(i + d + btns.length) % btns.length];
+        choose(next.getAttribute('data-value'));
+        next.focus();
+      });
+    });
+    sel.addEventListener('change', sync);
+    sync();
+  }
+
+  var cnt = $('upl-count');
+  if (cnt) {
+    var paintCount = function () {
+      var m = /^(-?\d+)/.exec(cnt.textContent);
+      var n = m ? parseInt(m[1], 10) : 100;
+      var st = n <= 0 ? 'full' : (n <= 15 ? 'warn' : 'ok');
+      if (cnt.getAttribute('data-state') !== st) cnt.setAttribute('data-state', st);
+    };
+    new MutationObserver(paintCount).observe(cnt, { childList: true, characterData: true, subtree: true });
+    paintCount();
+  }
+
+  var bar = $('upl-bar');
+  if (bar) {
+    var paintBar = function () {
+      var st = bar.getAttribute('aria-valuenow') === '100' ? 'done' : 'running';
+      if (bar.getAttribute('data-state') !== st) bar.setAttribute('data-state', st);
+    };
+    new MutationObserver(paintBar).observe(bar, { attributes: true, attributeFilter: ['aria-valuenow'] });
+    paintBar();
+  }
+})();
+</script>
+<script>
+(function () {
+  'use strict';
+  var linked = [], token = 0, started = false;
+
+  function $(id) { return document.getElementById(id); }
+  function api() { return window.pywebview && window.pywebview.api; }
+  function fmtDate(d) {
+    if (d === null || d === undefined || d === '') return 'date unknown';
+    var dt = typeof d === 'number' ? new Date(d * 1000) : new Date(d);
+    return isNaN(dt.getTime()) ? String(d) : dt.toLocaleDateString();
+  }
+  function option(value, text, disabled) {
+    var o = document.createElement('option');
+    o.value = value;
+    o.textContent = text;
+    if (disabled) o.disabled = true;
+    return o;
+  }
+  function showErr(text) {
+    var box = $('vv-log-pick-err');
+    box.textContent = text || '';
+    box.hidden = !text;
+  }
+  function render(entries) {
+    var sel = $('vv-log-pick');
+    sel.textContent = '';
+    sel.appendChild(option('', 'Select a vault...'));
+    linked = entries.filter(function (e) {
+      return e && typeof e === 'object' && typeof e.youtube_url === 'string' && e.youtube_url !== '';
+    });
+    if (!linked.length) sel.appendChild(option('', 'No uploaded vaults yet', true));
+    linked.forEach(function (e, i) {
+      sel.appendChild(option(String(i), (e.title ? String(e.title) : '(untitled)') + ' \u2014 ' + fmtDate(e.date)));
+    });
+    sel.value = '';
+    sel.disabled = false;
+  }
+  function failed(text) {
+    var sel = $('vv-log-pick');
+    linked = [];
+    sel.textContent = '';
+    sel.appendChild(option('', 'Select a vault...'));
+    sel.disabled = true;
+    showErr(text);
+  }
+  function loadLogPicker() {
+    var a = api(), mine = ++token;
+    if (!a || typeof a.list_upload_log !== 'function') { failed('The app does not support "list_upload_log" yet.'); return; }
+    a.list_upload_log().then(function (r) {
+      if (mine !== token) return;                       // a newer refresh is in flight
+      if (r && r.ok && Array.isArray(r.entries)) { showErr(''); render(r.entries); }
+      else failed((r && r.error) || 'Could not load the upload log.');
+    }, function () {
+      if (mine === token) failed('Lost contact with the app.');
+    });
+  }
+  function onPick() {
+    var sel = $('vv-log-pick');
+    if (sel.value === '') return;
+    var e = linked[Number(sel.value)];
+    if (e) $('vv-video').value = e.youtube_url;         // fill only; decoding is not started
+    sel.value = '';                                     // so the same vault can be picked again
+  }
+  function start() {
+    if (started) return;
+    started = true;
+    $('vv-log-pick').addEventListener('change', onPick);
+    $('vv-tab-decode').addEventListener('click', loadLogPicker);
+    loadLogPicker();
+  }
+
+  window.loadLogPicker = loadLogPicker;
+  if (api()) start(); else window.addEventListener('pywebviewready', start);
+})();
+</script>
+<script>
+(function () {
+  'use strict';
+  var REFRESH_MS = 30000, timer = null, openId = null, token = 0, listToken = 0;
+
+  function $(id) { return document.getElementById(id); }
+  function callApi(name) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    var a = window.pywebview && window.pywebview.api;
+    if (!a || typeof a[name] !== 'function') {
+      return Promise.resolve({ ok: false, error: 'The app does not support "' + name + '" yet.' });
+    }
+    return a[name].apply(null, args).catch(function () { return { ok: false, error: 'Lost contact with the app.' }; });
+  }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function button(text, onClick) {
+    var b = el('button', 'vv-btn', text);
+    b.type = 'button';
+    b.addEventListener('click', onClick);
+    return b;
+  }
+  function showMsg(text, kind) {
+    var box = $('view-msg');
+    box.textContent = text || '';
+    box.hidden = !text;
+    if (kind) box.setAttribute('data-kind', kind); else box.removeAttribute('data-kind');
+  }
+  function closePreview() {
+    openId = null; token++;
+    $('view-preview').hidden = true;
+    $('view-preview-body').textContent = '';
+  }
+  function where(item) {
+    if (item.location === 'app') {
+      return 'Temporary, about ' + Math.max(0, Math.ceil((item.expires_in_seconds || 0) / 60)) + ' min left';
+    }
+    return item.folder ? 'Saved to ' + item.folder : 'Saved to your chosen folder (path not reported by the app)';
+  }
+  function render(items) {
+    var list = $('view-list');
+    list.textContent = '';
+    $('view-empty').hidden = items.length > 0;
+    items.forEach(function (item) {
+      var row = el('li', 'vv-ulog__row');
+      var head = el('div', 'vv-ulog__head');
+      var name = el('button', 'vv-view__name', String(item.name));
+      name.type = 'button';
+      name.addEventListener('click', function () { preview(item); });
+      head.appendChild(name);
+      if (item.location === 'app') head.appendChild(button('Save copy', function () { saveCopy(item.id); }));
+      var size = typeof item.size_bytes === 'number' ? (item.size_bytes / 1048576).toFixed(2) + ' MB' : 'size unknown';
+      row.append(head, el('div', 'vv-ulog__meta', size + ' \u00b7 ' + where(item)));
+      list.appendChild(row);
+    });
+    if (openId !== null && !items.some(function (i) { return i.id === openId; })) closePreview();
+  }
+  function load() {
+    var mine = ++listToken;
+    return callApi('viewer_list').then(function (r) {
+      if (mine !== listToken) return;
+      if (r && r.ok && Array.isArray(r.items)) render(r.items);
+      else showMsg((r && r.error) || 'Could not load the viewer.', 'error');
+    });
+  }
+  function preview(item) {
+    closePreview();
+    openId = item.id;
+    var mine = token, body = $('view-preview-body');
+    $('view-preview-name').textContent = String(item.name);
+    $('view-preview').hidden = false;
+    body.textContent = 'Loading\u2026';
+    callApi('viewer_preview', item.id).then(function (r) {
+      if (mine !== token) return;                     // another item was clicked meanwhile
+      body.textContent = '';
+      if (!r || !r.ok) { body.appendChild(el('div', 'vv-msg', (r && r.error) || 'Could not preview.')); return; }
+      if (r.preview !== false && typeof r.text === 'string') {
+        body.appendChild(el('pre', 'vv-view__pre', r.text));
+        return;
+      }
+      if (r.preview !== false && typeof r.data_url === 'string' && r.data_url.indexOf('data:image/') === 0) {
+        var img = el('img', 'vv-view__img');
+        img.alt = String(item.name);
+        img.src = r.data_url;
+        body.appendChild(img);
+        return;
+      }
+      var row = el('div', 'vv-row');
+      row.appendChild(button('Open in player', function () {
+        callApi('viewer_open_external', item.id).then(function (o) {
+          if (o && o.ok) showMsg(''); else showMsg((o && o.error) || 'Could not open the file.', 'error');
+        });
+      }));
+      body.append(el('div', 'vv-ulog__meta', r.reason || 'No preview for this file.'), row);
+    });
+  }
+  function saveCopy(itemId) {
+    // The app has no choose_folder(); choose_input_folder is its plain folder picker.
+    callApi('choose_input_folder').then(function (p) {
+      if (!p || !p.ok) { if (p && !p.cancelled) showMsg(p.error, 'error'); return; }
+      return callApi('viewer_save_copy', itemId, p.paths[0]).then(function (r) {
+        if (r && r.ok) showMsg('Saved a copy: ' + r.path, 'ok');
+        else showMsg((r && r.error) || 'Could not save the copy.', 'error');
+      });
+    });
+  }
+  $('view-close').addEventListener('click', function () {
+    closePreview();
+    callApi('viewer_close').then(function (r) {
+      if (!r || typeof r.deleted !== 'number') { showMsg((r && r.error) || 'Could not close the viewer.', 'error'); return; }
+      var failed = Array.isArray(r.failed) ? r.failed : [];
+      showMsg('Deleted ' + r.deleted + ' temporary file(s).' +
+              (failed.length ? ' Not deleted: ' + failed.join('; ') : ''), failed.length ? 'error' : 'ok');
+      load();
+    });
+  });
+
+  window.viewerTab = function (shown) {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (!shown) return;
+    load();
+    timer = setInterval(load, REFRESH_MS);
+  };
+})();
+</script>
+<script>
+function showPanel(name) {
+  'use strict';
+  ['encode', 'log', 'upload', 'viewer'].forEach(function (n) {
+    document.getElementById('panel-' + n).hidden = n !== name;
+    document.getElementById('tab-' + n).setAttribute('aria-selected', String(n === name));
+  });
+  if (name === 'log') window.loadUploadLog();
+  if (name === 'upload') window.loadUploadable();
+  window.viewerTab(name === 'viewer');
+}
+document.getElementById('tab-encode').onclick = function () { showPanel('encode'); };
+document.getElementById('tab-log').onclick = function () { showPanel('log'); };
+document.getElementById('tab-upload').onclick = function () { showPanel('upload'); };
+document.getElementById('tab-viewer').onclick = function () { showPanel('viewer'); };
+</script>
+
+</body>
+</html>

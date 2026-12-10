@@ -1,0 +1,48 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Packaging output and build folder
+dist/
+build/
+*.spec.bak
+
+# Binaries bundled with the app (large, not source code)
+bin/
+
+# Runtime and working data (never commit)
+work/
+output/
+status/
+uploads_log.json
+*.tmp
+
+# Test inputs and encoded videos
+test_input.bin
+vv3mb.bin
+*.bin
+*.mp4
+*.mkv
+*.webm
+*.mov
+
+# Logs and backups
+*.log
+roundtrip.log
+*_backup*.html
+*_backup_*.html
+
+# Secrets (keep these out of the repository)
+client_secret*.json
+*.key
+*.pem
+*.bak
+.env
+
+# Editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
