@@ -485,29 +485,9 @@ body {
           <span class="ed-label" id="ed-lbl-dest">Destination</span>
           <div class="ed-ctl ed-ctl--col">
             <label class="ed-check"><input type="radio" name="vv-dest" value="save" checked> Save to folder</label>
-            <label class="ed-check"><input type="radio" name="vv-dest" value="upload"> Upload to YouTube only</label>
-            <label class="ed-check"><input type="radio" name="vv-dest" value="both"> Save and upload</label>
+            <label class="ed-check"><input type="radio" name="vv-dest" value="stage"> Keep in app for upload</label>
           </div>
-        </div>
-        <div class="vv-msg ed-callout" id="vv-dest-warn" data-kind="warn" role="alert" hidden>Upload only: the local copy is deleted after YouTube confirms the upload. The data will then exist only on YouTube. Keep your passphrase safe.</div>
-        <div class="vv-controls ed-sub" id="vv-dest-yt" hidden>
-          <div class="ed-field">
-            <label class="ed-label" for="vv-dest-privacy">Privacy</label>
-            <div class="ed-ctl">
-              <select class="vv-input" id="vv-dest-privacy">
-                <option value="unlisted" selected>Unlisted</option>
-                <option value="private">Private</option>
-                <option value="public">Public</option>
-              </select>
-            </div>
-          </div>
-          <div class="ed-field ed-field--full" id="vv-dest-public-row" hidden>
-            <label class="ed-check"><input type="checkbox" id="vv-dest-public-ok"> I understand this makes the video public</label>
-          </div>
-          <div class="ed-field">
-            <label class="ed-label" for="vv-dest-account">Account</label>
-            <div class="ed-ctl"><input class="vv-input" id="vv-dest-account" type="text" value="main" autocomplete="off" spellcheck="false"></div>
-          </div>
+          <p class="ed-hint" id="vv-dest-note" hidden>Kept in the app until you upload it from the Upload tab.</p>
         </div>
         <div class="ed-field">
           <label class="ed-label" for="vv-mode-sel">Upload mode</label>
@@ -668,6 +648,10 @@ body {
       <div class="ed-ctl"><select class="vv-input" id="upl-entry"></select></div>
     </div>
     <div class="ed-field">
+      <span class="ed-label">Local copy</span>
+      <div class="ed-ctl"><span class="vv-path" id="upl-local"></span></div>
+    </div>
+    <div class="ed-field">
       <label class="ed-label" for="upl-title">Log title</label>
       <div class="ed-ctl">
         <input class="vv-input" id="upl-title" type="text" maxlength="100" autocomplete="off" spellcheck="false">
@@ -699,6 +683,14 @@ body {
     <div class="ed-field">
       <label class="ed-label" for="upl-account">Account</label>
       <div class="ed-ctl"><input class="vv-input" id="upl-account" type="text" value="main" autocomplete="off" spellcheck="false"></div>
+    </div>
+    <div class="ed-field" id="upl-after" role="radiogroup" aria-labelledby="upl-lbl-after">
+      <span class="ed-label" id="upl-lbl-after">After upload</span>
+      <div class="ed-ctl ed-ctl--col">
+        <label class="ed-check"><input type="radio" name="upl-after" value="keep" checked> Keep local copy</label>
+        <label class="ed-check"><input type="radio" name="upl-after" value="delete"> Delete local copy after upload</label>
+      </div>
+      <div class="vv-msg ed-callout" id="upl-after-warn" data-kind="warn" role="alert" hidden>The local copy is deleted only after YouTube confirms the upload.</div>
     </div>
     <div class="ed-field">
       <span class="ed-label ed-label--spacer" aria-hidden="true"></span>
@@ -1138,11 +1130,9 @@ body {
   }
   function destination() { return document.querySelector('input[name="vv-dest"]:checked').value; }
   function refreshDest() {
-    var enc = mode === 'encode', d = destination();
-    $('vv-loc-row').hidden = enc && d === 'upload';
-    $('vv-dest-warn').hidden = d !== 'upload';
-    $('vv-dest-yt').hidden = d === 'save';
-    $('vv-dest-public-row').hidden = $('vv-dest-privacy').value !== 'public';
+    var stage = mode === 'encode' && destination() === 'stage';
+    $('vv-loc-row').hidden = stage;            // "Choose folder" is not needed when staging
+    $('vv-dest-note').hidden = !stage;
     applyBusy();
   }
   function showUpload(text, kind, url) {
@@ -1209,11 +1199,9 @@ body {
     var all = E.controls.querySelectorAll('button, input, select');
     for (var i = 0; i < all.length; i++) all[i].disabled = busy;
     var enc = mode === 'encode', d = destination();
-    var needsLoc = !(enc && d === 'upload');
-    var needsPublicOk = enc && d !== 'save' && $('vv-dest-privacy').value === 'public' &&
-                        !$('vv-dest-public-ok').checked;
+    var needsLoc = !(enc && d === 'stage');
     var needsSave = !enc && isLarge() && !saveFolder;
-    E.start.disabled = busy || (needsLoc && !hasLoc) || needsPublicOk || needsSave;
+    E.start.disabled = busy || (needsLoc && !hasLoc) || needsSave;
     refreshSave();
     ['vv-save', 'vv-save-exit', 'vv-del'].forEach(function (id) { $(id).disabled = busy; });
     // option B stays unavailable
@@ -1267,11 +1255,6 @@ body {
     Array.prototype.forEach.call(document.querySelectorAll('input[name="vv-dest"]'), function (radio) {
       radio.onchange = refreshDest;
     });
-    $('vv-dest-privacy').onchange = function () {
-      $('vv-dest-public-ok').checked = false;       // always re-confirm Public
-      refreshDest();
-    };
-    $('vv-dest-public-ok').onchange = refreshDest;
     E.video.oninput = applyBusy;
     $('vv-pick-save').onclick = function () {
       call('choose_input_folder').then(function (r) {
@@ -1286,7 +1269,7 @@ body {
       var dest = mode === 'encode' ? destination() : 'save';
       var p = mode === 'encode'
         ? call('start_encode', inputs, pw, $('vv-mode-sel').value, $('vv-compress').checked,
-               dest, $('vv-dest-privacy').value, $('vv-dest-account').value)
+               dest, 'unlisted', 'main')   // privacy and account are now chosen on the Upload tab
         : call('start_decode', E.video.value, pw, isLarge() ? saveFolder : null);
       if (mode === 'decode') { decodeSource = E.video.value.trim(); decodeOldRun = lastRunId; }
       pw = null;
@@ -1294,7 +1277,6 @@ body {
         if (r.ok) {
           E.pass.value = ''; say('Started.', 'ok');
           watchId++; showUpload('');
-          if (dest !== 'save') watchUpload(watchId);
         } else { decodeSource = ''; say(r.error, 'error'); }
         pollState();
       });
@@ -1692,6 +1674,12 @@ body {
     }
     return null;
   }
+  function deleteLocal() { return document.querySelector('input[name="upl-after"]:checked').value === 'delete'; }
+  function showLocal() {
+    var e = selected();
+    $('upl-local').textContent = !e ? '' : e.location === 'app' ? 'Kept in the app'
+      : 'Saved to ' + (e.folder ? String(e.folder) : 'your chosen folder');
+  }
   // Display only: start_upload builds the real title.
   function ytTitle() {
     var e = selected();
@@ -1707,6 +1695,8 @@ body {
     $('upl-yt-title').textContent = ytTitle();
     var pub = $('upl-privacy').value === 'public';
     $('upl-public-row').hidden = !pub;
+    $('upl-after-warn').hidden = !deleteLocal();
+    showLocal();
     var ok = !running && selected() !== null && title.trim() !== '' &&
              $('upl-account').value.trim() !== '' && (!pub || $('upl-public-ok').checked);
     $('upl-go').disabled = !ok;
@@ -1714,6 +1704,8 @@ body {
   function useSelectedTitle() {
     var e = selected();
     $('upl-title').value = e && e.title ? String(e.title).slice(0, 100) : '';
+    var del = !!e && e.local_policy === 'delete_after_upload';
+    document.querySelector('input[name="upl-after"][value="' + (del ? 'delete' : 'keep') + '"]').checked = true;
     refreshForm();
   }
   function fillEntries(list) {
@@ -1802,7 +1794,7 @@ body {
     $('upl-url').hidden = true; $('upl-url').textContent = '';
     $('upl-progress').hidden = true; $('upl-bar').hidden = true;
     callApi('start_upload', String(e.entry_id), $('upl-title').value, $('upl-privacy').value,
-            $('upl-account').value).then(function (r) {
+            $('upl-account').value, deleteLocal()).then(function (r) {
       if (!r || !r.ok) { showMsg((r && r.error) || 'Could not start the upload.'); stop(); return; }
       setProgress(0, 0);
       schedule();
@@ -1816,6 +1808,9 @@ body {
     $('upl-title').addEventListener('input', refreshForm);
     $('upl-account').addEventListener('input', refreshForm);
     $('upl-public-ok').addEventListener('change', refreshForm);
+    Array.prototype.forEach.call(document.querySelectorAll('input[name="upl-after"]'), function (r) {
+      r.addEventListener('change', refreshForm);
+    });
     $('upl-privacy').addEventListener('change', function () {
       $('upl-public-ok').checked = false;           // always re-confirm Public
       refreshForm();

@@ -22,7 +22,7 @@ LOG_FORMAT_VERSION = 1
 FORBIDDEN_KEY_NAMES = {"passphrase", "password", "token", "secret", "key"}
 
 _REQUIRED_FIELDS = ("title", "local_file_name", "date", "file_size_bytes", "file_id")
-_OPTIONAL_FIELDS = ("video_id", "youtube_url", "manifest", "metadata")
+_OPTIONAL_FIELDS = ("video_id", "youtube_url", "manifest", "metadata", "local_policy")
 
 _lock = threading.Lock()
 
@@ -116,6 +116,12 @@ def _require_str(name, value, allow_none=False):
         raise LogValidationError(f"{name} must be a non-empty string")
 
 
+def _validate_policy(policy):
+    if policy not in ("keep", "delete_after_upload"):
+        raise LogValidationError(
+            f"local_policy must be 'keep' or 'delete_after_upload', got {policy!r}")
+
+
 def _validate_entry(entry):
     if not isinstance(entry, dict):
         raise LogValidationError("entry must be a dict")
@@ -126,6 +132,7 @@ def _validate_entry(entry):
     unknown = set(entry) - set(_REQUIRED_FIELDS) - set(_OPTIONAL_FIELDS)
     if unknown:
         raise LogValidationError(f"entry has unknown field(s): {sorted(unknown)}")
+    _validate_policy(entry.get("local_policy", "keep"))
     _require_str("title", entry["title"])
     _require_str("local_file_name", entry["local_file_name"])
     _require_str("file_id", entry["file_id"])
@@ -224,6 +231,7 @@ def add_entry(entry, path=None):
             "youtube_url": entry.get("youtube_url"),
             "manifest": copy.deepcopy(entry.get("manifest")),
             "metadata": copy.deepcopy(entry.get("metadata")),
+            "local_policy": entry.get("local_policy", "keep"),
             "created_at": now,
             "updated_at": now,
         }
@@ -241,6 +249,19 @@ def update_title(entry_id, new_title, path=None):
         data = _load_unlocked(p)
         e = _find(data, entry_id)
         e["title"] = new_title.strip()
+        e["updated_at"] = _now_iso(after=e.get("updated_at"))
+        _atomic_write(p, data)
+        return copy.deepcopy(e)
+
+
+def update_policy(entry_id, local_policy, path=None):
+    """Set what happens to the local files after upload. Returns the entry."""
+    _validate_policy(local_policy)
+    p = _resolve(path)
+    with _lock:
+        data = _load_unlocked(p)
+        e = _find(data, entry_id)
+        e["local_policy"] = local_policy
         e["updated_at"] = _now_iso(after=e.get("updated_at"))
         _atomic_write(p, data)
         return copy.deepcopy(e)

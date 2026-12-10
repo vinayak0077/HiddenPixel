@@ -40,6 +40,7 @@ client_secret*.json
 *.pem
 *.bak
 .env
+*_backup*.py
 
 # Editor and OS files
 .vscode/

@@ -31,6 +31,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import webview
@@ -49,7 +50,7 @@ ENCODE_PREFIX = "VideoVault_"
 DECODE_PREFIX = "Restored_"
 UPLOAD_PREFIX = "vv_up_"            # temporary encode folders under work/
 ENTRY_MARKER = ".vv_entry"          # inside such a folder: the id of its log entry
-DESTINATIONS = ("save", "upload", "both")
+DESTINATIONS = ("save", "stage")
 LOCAL_POLICIES = ("keep", "delete_after_upload")
 DECODE_WORK_PREFIX = "vv_dec_"      # private folder pipeline.decode restores into
 VIEWER_SWEEP_EVERY = 60
@@ -153,8 +154,13 @@ def _state_dir():
 
 
 def _work_dir():
-    import pack as pack_mod                  # same work/ folder that pack.py uses
-    return str(pack_mod.WORK_DIR)
+    return str(Path(config.PROJECT_ROOT) / "work")
+
+
+def _under_work(path):
+    """True only if path really is inside PROJECT_ROOT/work (links resolved)."""
+    root, real = _norm(_work_dir()), _norm(path)
+    return real != root and _is_within(real, root)
 
 
 def _decode_work_dir():
@@ -358,8 +364,9 @@ class Api:
                 # Private staging: files move on only after the SHA-256 check passed.
                 out_dir = os.path.join(_decode_work_dir(), DECODE_WORK_PREFIX + task_id)
                 os.makedirs(out_dir)
-            elif args.get("destination") == "upload":
-                # Not added to _created: only the upload may use or delete this folder.
+            elif args.get("destination") == "stage":
+                # Temporary name: the file ID is only known after encoding.
+                # Not added to _created: only the upload may delete this folder.
                 out_dir = os.path.join(_work_dir(), UPLOAD_PREFIX + task_id)
                 os.makedirs(out_dir)
             else:
@@ -382,7 +389,6 @@ class Api:
 
     def _run_job(self, kind, st, secret, out_dir, args):
         prog = _Progress(st, kind)
-        handed_off = False                        # True once start_upload took the job lock
         try:
             from video_vault import pipeline      # late: the window opens even if it breaks
             if kind == "encode":
@@ -391,17 +397,29 @@ class Api:
                                       progress=prog)
                 prog.complete_all()
                 destination = args.get("destination", "save")
-                self._outputs = {"dir": None if destination == "upload" else out_dir,
-                                 "warnings": [],
+                if destination == "stage":
+                    file_id = getattr(res, "file_id", None)
+                    if not file_id:
+                        with open(res.manifest_path, "r", encoding="utf-8") as f:
+                            file_id = json.load(f).get("file_id")
+                    if not isinstance(file_id, str) or not FILE_ID_RE.fullmatch(file_id):
+                        raise ValueError("encode result has no usable file ID; files kept in " + out_dir)
+                    final = os.path.join(_work_dir(), file_id)
+                    if os.path.lexists(final):
+                        raise FileExistsError("%s already exists; new files kept in %s"
+                                              % (final, out_dir))
+                    os.rename(out_dir, final)
+                    moved = {n: os.path.join(final, Path(getattr(res, n)).name)
+                             for n in ("master_path", "upload_path", "manifest_path")}
+                    res = SimpleNamespace(frame_count=res.frame_count, file_id=file_id, **moved)
+                    out_dir = final
+                self._outputs = {"dir": out_dir, "warnings": [],
                                  "files": [Path(res.master_path).name, Path(res.upload_path).name,
                                            Path(res.manifest_path).name]}
                 st.finish(True, "Encoded %d frames. Master video, upload copy and manifest saved."
                           % res.frame_count)
-                policy = "delete_after_upload" if destination == "upload" else "keep"
-                entry = self._log_encode(st, secret, res, args["inputs"], policy)   # after status is done
-                if destination != "save":
-                    secret.clear()                # the upload never needs the passphrase
-                    handed_off = self._upload_after_encode(entry, out_dir, args)
+                policy = "delete_after_upload" if destination == "stage" else "keep"
+                self._log_encode(st, secret, res, args["inputs"], policy)   # after status is done
             else:
                 src = args["source"]
                 dl_dir = None
@@ -448,8 +466,7 @@ class Api:
             except Exception:  # noqa: BLE001
                 pass
             secret.clear()
-            if not handed_off:
-                self._end()
+            self._end()
 
     def _upload_after_encode(self, entry, out_dir, args):
         """Start the same background upload as start_upload. Returns True if start_upload
@@ -460,7 +477,8 @@ class Api:
 
         entry_id = (entry or {}).get("id") or (entry or {}).get("entry_id")
         if not entry_id:
-            fail("Not uploaded: the upload log was not updated.")
+            why = " ".join((self._outputs or {}).get("warnings") or [])
+            fail(("Not uploaded: the upload log was not updated. " + why).strip())
             return False
         if args["destination"] == "upload":
             try:
@@ -481,13 +499,16 @@ class Api:
         """Call only after set_video_id succeeded. Returns a warning string or None."""
         folder = os.path.dirname(upload_path)
         try:
-            if (os.path.dirname(_norm(folder)) != _norm(_work_dir())
-                    or not os.path.basename(folder).startswith(UPLOAD_PREFIX)
-                    or os.path.islink(folder)):
-                return None                       # a saved copy: never touched
             entry = uploads_log.get_entry(entry_id, path=_log_path()) or {}
-            if entry.get("local_policy", "keep") != "delete_after_upload":
-                return "Uploaded, but the log has no delete policy. Files kept in " + folder
+            if entry.get("local_policy") != "delete_after_upload":
+                return None
+            name = os.path.basename(folder)
+            if (os.path.islink(folder)
+                    or os.path.dirname(_norm(folder)) != _norm(_work_dir())
+                    or _norm(folder) == _norm(config.VIEWER_DIR)
+                    or not (name == entry.get("file_id") or name.startswith(UPLOAD_PREFIX))
+                    or not all(_under_work(p) for p in _files_under(folder))):
+                return None                       # not a staged copy: never touched
             shutil.rmtree(folder)
         except Exception as exc:  # noqa: BLE001 - the upload itself succeeded
             return "Uploaded, but could not delete the local files (%s). Check %s" % (
@@ -582,19 +603,28 @@ class Api:
         return d
 
     def _log_encode(self, st, secret, res, inputs, local_policy="keep"):
-        """Add a finished encode to the upload log. A failure is reported in the status file
-        and the outputs warnings; it never undoes the encode."""
+        """Add a finished encode to the upload log and read it back. A failure is reported in
+        the status file and the outputs warnings; it never undoes the encode."""
         try:
             result = self._encode_result_dict(res, inputs)
             result["local_policy"] = local_policy
             logged = self.log_encode_result(result)
             if logged.get("ok"):
-                return logged.get("entry")
-            problem = logged.get("error") or "unknown error"
+                entry = logged.get("entry")
+                entry_id = ((entry.get("id") or entry.get("entry_id"))
+                            if isinstance(entry, dict) else entry)
+                saved = (uploads_log.get_entry(entry_id, path=_log_path())
+                         if isinstance(entry_id, str) else None)
+                if saved:
+                    return saved
+                problem = "add_entry ran, but the entry could not be read back"
+            else:
+                problem = logged.get("error") or "unknown error"
         except Exception as exc:  # noqa: BLE001
-            problem = type(exc).__name__
-        problem = secret.scrub(str(problem))[:80]
-        log.error("upload log not updated")
+            log.exception("could not log the encode result")
+            problem = "%s: %s" % (type(exc).__name__, exc)
+        problem = secret.scrub(str(problem))[:300]
+        log.error("upload log not updated: %s", problem)
         try:
             if self._outputs is not None:
                 self._outputs["warnings"].append("Upload log not updated: " + problem)
@@ -692,15 +722,11 @@ class Api:
     # ---- page-facing: jobs --------------------------------------------------
     def start_encode(self, inputs, passphrase, upload_mode="A", compress=True,
                      destination="save", privacy="unlisted", account_label=""):
+        if destination in ("upload", "both"):
+            return {"ok": False, "error": "Upload from the Upload tab."}
         if destination not in DESTINATIONS:
-            return {"ok": False, "error": "Destination must be save, upload or both."}
-        if destination != "save":
-            privacy = "unlisted" if privacy is None else privacy
-            if privacy not in self._UP_PRIVACY:
-                return {"ok": False, "error": "Privacy must be unlisted, private or public."}
-            if not isinstance(account_label, str) or not account_label.strip():
-                return {"ok": False, "error": "Choose a YouTube account."}
-        if destination != "upload" and not self._location:
+            return {"ok": False, "error": "Destination must be save or stage."}
+        if destination == "save" and not self._location:
             return {"ok": False, "error": "Choose a location first."}
         if not isinstance(inputs, (list, tuple)) or not inputs:
             return {"ok": False, "error": "Add at least one file, folder or zip."}
@@ -712,7 +738,7 @@ class Api:
             return {"ok": False, "error": "Enter a passphrase."}
         if upload_mode != "A":
             return {"ok": False, "error": "Only mode A (save files for manual upload) is available yet."}
-        if destination == "upload":
+        if destination == "stage":
             try:
                 os.makedirs(_work_dir(), exist_ok=True)
                 err = _validate_location(_work_dir())
@@ -726,14 +752,9 @@ class Api:
             return {"ok": False, "error": "A job is already running."}
         secret = _Secret(passphrase)
         passphrase = None
-        if destination != "save":                 # forget the previous upload's result
-            with self._up_lock:
-                self._up.update(state="idle", bytes_sent=0, total_bytes=0, video_id=None,
-                                url=None, error=None, warning=None)
         return self._launch("encode", ENCODE_PREFIX, secret,
                             {"inputs": paths, "compress": bool(compress),
-                             "destination": destination, "privacy": privacy,
-                             "account_label": account_label})
+                             "destination": destination})
 
     def start_decode(self, source, passphrase, save_folder=None):
         """source: a video file path, a YouTube link, or an 11-character video ID.
@@ -848,6 +869,7 @@ class Api:
                                       if result.get("local_policy") in LOCAL_POLICIES else "keep")}
             return {"ok": True, "entry": uploads_log.add_entry(entry, path=_log_path())}
         except Exception as exc:  # noqa: BLE001
+            log.exception("add_entry failed")
             return _log_error(exc)
 
     def list_upload_log(self):
@@ -947,8 +969,13 @@ class Api:
         name = os.path.basename(entry.get("local_file_name") or "")
         if not name.endswith(".upload.mp4"):
             return None
+        file_id = entry.get("file_id")
+        if isinstance(file_id, str) and FILE_ID_RE.fullmatch(file_id):   # "stage"
+            staged = Path(_work_dir()) / file_id / name
+            if staged.is_file():
+                return str(staged)
         entry_id = entry.get("id") or entry.get("entry_id")
-        for folder in Path(_work_dir()).glob(UPLOAD_PREFIX + "*"):   # "upload" destination
+        for folder in Path(_work_dir()).glob(UPLOAD_PREFIX + "*"):   # older "upload only" runs
             try:
                 if ((folder / ENTRY_MARKER).read_text(encoding="utf-8") == entry_id
                         and (folder / name).is_file()):
@@ -967,18 +994,24 @@ class Api:
         try:
             out = []
             for e in reversed(uploads_log.list_entries(path=_log_path())):
-                if e.get("video_id") or self._find_upload_file(e) is None:
+                if e.get("video_id"):
+                    continue
+                path = self._find_upload_file(e)
+                if path is None:
                     continue
                 out.append({"entry_id": e.get("id") or e.get("entry_id"),
                             "title": e.get("title"),
                             "local_file_name": e.get("local_file_name"),
                             "file_size_bytes": e.get("file_size_bytes"),
-                            "date": e.get("date")})
+                            "date": e.get("date"),
+                            "local_policy": e.get("local_policy", "keep"),
+                            "in_work": _under_work(path)})
             return {"ok": True, "entries": out}
         except Exception as exc:  # noqa: BLE001
             return _log_error(exc)
 
-    def start_upload(self, entry_id, log_title, privacy="unlisted", account_label=""):
+    def start_upload(self, entry_id, log_title, privacy="unlisted", account_label="",
+                     delete_local=None):
         reserved = False
         try:
             if not isinstance(entry_id, str) or not entry_id.strip():
@@ -1000,6 +1033,8 @@ class Api:
             if not isinstance(account_label, str) or not account_label.strip():
                 return {"ok": False, "error": "Choose a YouTube account."}
             account_label = account_label.strip()
+            if delete_local is not None and not isinstance(delete_local, bool):
+                return {"ok": False, "error": "delete_local must be true or false."}
             file_id = entry.get("file_id")
             if not isinstance(file_id, str) or not file_id.strip():
                 return {"ok": False, "error": "This log entry has no file ID."}
@@ -1028,6 +1063,10 @@ class Api:
                                 video_id=None, url=None, error=None, warning=None)
             try:
                 uploads_log.update_title(entry_id, log_title, path=_log_path())
+                if delete_local is not None:      # None: keep the entry's own policy
+                    uploads_log.update_policy(
+                        entry_id, "delete_after_upload" if delete_local else "keep",
+                        path=_log_path())
             except Exception:
                 with self._up_lock:
                     self._up["state"] = "idle"
@@ -1045,9 +1084,16 @@ class Api:
 
     def _upload_worker(self, entry_id, upload_path, yt_title, description,
                        account_label, privacy):
-        def fail(msg, **extra):
+        video_id = url = None
+
+        def fail(msg):
             with self._up_lock:
-                self._up.update(state="failed", error=msg, **extra)
+                self._up.update(state="failed", error=msg)
+
+        def done(warning):
+            with self._up_lock:
+                self._up.update(state="done", video_id=video_id, url=url, error=None,
+                                warning=warning)
 
         def progress(sent, total):
             with self._up_lock:
@@ -1068,16 +1114,18 @@ class Api:
             try:
                 uploads_log.set_video_id(entry_id, video_id, url, path=_log_path())
             except Exception:  # noqa: BLE001
-                fail("Uploaded, but the log was not updated. Record this link by hand: " + url,
-                     video_id=video_id, url=url)
+                log.exception("set_video_id failed")
+                done("Uploaded, but the log needs a manual link. Paste this into Save link: "
+                     "%s Local files were kept." % url)
                 return
-            warning = self._delete_work_copy(entry_id, upload_path)
-            with self._up_lock:
-                self._up.update(state="done", video_id=video_id, url=url, error=None,
-                                warning=warning)
+            done(self._delete_work_copy(entry_id, upload_path))
         except Exception as exc:  # noqa: BLE001
             log.error("upload failed: %s", type(exc).__name__)
-            fail("Upload error: %s" % type(exc).__name__)
+            if video_id:
+                done("Uploaded (video ID %s), but a later step failed (%s). Check the log "
+                     "and add the link by hand if it is missing." % (video_id, type(exc).__name__))
+            else:
+                fail("Upload error: %s" % type(exc).__name__)
         finally:
             self._end()
 
